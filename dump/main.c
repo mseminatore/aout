@@ -88,11 +88,7 @@ int main(int argc, char *argv[])
 
 	printf("\nDump of file: %s\n\n", filename);
 
-	/* A file with no relocation entries is a stripped executable */
-	if (aout_get_text_reloc_size(obj) == 0 && aout_get_data_reloc_size(obj) == 0)
-		puts("File Type: STRIPPED EXECUTABLE\n");
-	else
-		puts("File Type: OBJECT FILE\n");
+	puts(aout_is_executable(obj) ? "File Type: EXECUTABLE\n" : "File Type: OBJECT FILE\n");
 
 	if (g_dump_header)
 		aout_dump_header(obj, stdout);

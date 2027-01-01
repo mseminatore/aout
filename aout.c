@@ -343,14 +343,24 @@ void aout_clear(aout_object_file_t *obj)
 	obj->bss_base = 0;
 }
 
+static int is_known_magic(int32_t a_magic)
+{
+	return (a_magic & 0xFFFF) == AOUT_MAGIC || (a_magic & 0xFFFF) == AOUT_MAGIC_EXEC;
+}
+
 int aout_is_valid(const aout_object_file_t *obj)
 {
-	return obj && (obj->header.a_magic & 0xFFFF) == AOUT_MAGIC && obj->text_segment->size > 0;
+	return obj && is_known_magic(obj->header.a_magic) && obj->text_segment->size > 0;
+}
+
+int aout_is_executable(const aout_object_file_t *obj)
+{
+	return (obj->header.a_magic & 0xFFFF) == AOUT_MAGIC_EXEC;
 }
 
 void aout_set_machine(aout_object_file_t *obj, int machine)
 {
-	obj->header.a_magic = AOUT_MAGIC | (machine << 16);
+	obj->header.a_magic = (obj->header.a_magic & 0xFFFF) | (machine << 16);
 }
 
 int aout_get_machine(const aout_object_file_t *obj)
@@ -921,7 +931,13 @@ int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t modu
 			fprintf(stderr, "Error: %s: unknown or mismatched target machine!\n", module_name(&ls, m));
 			return AOUT_ERROR_MACHINE;
 		}
+		if (aout_is_executable(modules[m]))
+		{
+			fprintf(stderr, "Error: %s: already linked!\n", module_name(&ls, m));
+			return AOUT_ERROR_FORMAT;
+		}
 	}
+	out->header.a_magic = AOUT_MAGIC_EXEC;
 	aout_set_machine(out, ls.machine->machine);
 
 	ls.layout = (module_layout_t*)malloc(module_count * sizeof(module_layout_t));
@@ -996,6 +1012,15 @@ int aout_write_file(aout_object_file_t *obj, FILE *fptr)
 	
 	// Write header
 	fwrite(&obj->header, sizeof(obj->header), 1, fptr);
+	
+	if (aout_is_executable(obj))
+	{
+		aout_bases_t bases;
+		bases.text = obj->text_base;
+		bases.data = obj->data_base;
+		bases.bss = obj->bss_base;
+		fwrite(&bases, sizeof(bases), 1, fptr);
+	}
 	
 	// Write text segment
 	fwrite(obj->text_segment->data, obj->text_segment->size, 1, fptr);
@@ -1074,10 +1099,20 @@ static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr
 	if (fread(&obj->header, sizeof(obj->header), 1, fptr) != 1)
 		return AOUT_ERROR_FORMAT;
 
-	if ((h->a_magic & 0xFFFF) != AOUT_MAGIC || h->a_text < 0 || h->a_data < 0 || h->a_bss < 0 ||
+	if (!is_known_magic(h->a_magic) || h->a_text < 0 || h->a_data < 0 || h->a_bss < 0 ||
 		h->a_trsize < 0 || h->a_drsize < 0 ||
 		h->a_syms < 0 || h->a_syms > INT32_MAX / (int32_t)sizeof(aout_symbol_t))
 		return AOUT_ERROR_FORMAT;
+
+	if (aout_is_executable(obj))
+	{
+		aout_bases_t bases;
+		if (fread(&bases, sizeof(bases), 1, fptr) != 1)
+			return AOUT_ERROR_FORMAT;
+		obj->text_base = bases.text;
+		obj->data_base = bases.data;
+		obj->bss_base = bases.bss;
+	}
 
 	if ((err = read_bytes(obj->text_segment, h->a_text, fptr)) != AOUT_OK ||
 		(err = read_bytes(obj->data_segment, h->a_data, fptr)) != AOUT_OK ||
@@ -1179,6 +1214,12 @@ void aout_dump_header(aout_object_file_t *obj, FILE *f)
 	fprintf(f, "Symbol Table size: " HEX_PREFIX "%04X (%d) bytes\n", obj->header.a_syms, obj->header.a_syms);
 	fprintf(f, " Text reloc count: " HEX_PREFIX "%04X (%d) entries\n", obj->header.a_trsize, obj->header.a_trsize);
 	fprintf(f, " Data reloc count: " HEX_PREFIX "%04X (%d) entries\n", obj->header.a_drsize, obj->header.a_drsize);
+	if (aout_is_executable(obj))
+	{
+		fprintf(f, "Text Segment base: " HEX_PREFIX "%04X\n", obj->text_base);
+		fprintf(f, "Data Segment base: " HEX_PREFIX "%04X\n", obj->data_base);
+		fprintf(f, " BSS Segment base: " HEX_PREFIX "%04X\n", obj->bss_base);
+	}
 	fprintf(f, " Main Entry Point: " HEX_PREFIX "%04X\n\n", obj->header.a_entry);
 }
 

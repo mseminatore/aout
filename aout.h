@@ -37,7 +37,8 @@ extern "C" {
 #define AOUT_ERROR_LAYOUT -10		// segments overlap or exceed the address space
 
 // The low 16 bits of a_magic hold the magic number, the high 16 the machine
-#define AOUT_MAGIC 263
+#define AOUT_MAGIC 263		// object file
+#define AOUT_MAGIC_EXEC 267	// linked program, the header is followed by an aout_bases_t
 
 // Target machines. Stored in object files, so never renumber these.
 enum
@@ -66,6 +67,16 @@ typedef struct aout_header_t
 
 // Validate the size of the a.out struct (C89/C90 compatible assertion)
 typedef char aout_header_size_check[(sizeof(aout_header_t) == 32) ? 1 : -1];
+
+// Segment addresses, only present in the file of a linked program
+typedef struct aout_bases_t
+{
+	uint32_t text;
+	uint32_t data;
+	uint32_t bss;
+} aout_bases_t;
+
+typedef char aout_bases_size_check[(sizeof(aout_bases_t) == 12) ? 1 : -1];
 
 // Segment types for relocation entries
 enum
@@ -203,6 +214,7 @@ void aout_clear(aout_object_file_t *obj);
 
 // Validation
 int aout_is_valid(const aout_object_file_t *obj);
+int aout_is_executable(const aout_object_file_t *obj);	// is it a linked program?
 
 // Target machine, one of AOUT_MACH_xxx
 void aout_set_machine(aout_object_file_t *obj, int machine);
@@ -275,7 +287,9 @@ typedef struct aout_link_options_t
 // not changed and out must not be one of them. All symbol and relocation errors
 // are reported to stderr; the first error code is returned and out is cleared.
 //
-// On success out has its segment bases set, an absolute entry point, and the
+// Modules must be object files, not already linked programs.
+//
+// On success out is an executable with its segment bases set, an absolute entry point, and the
 // global symbols, with values relative to the segment bases. options may be NULL.
 int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t module_count,
 	const aout_link_options_t *options);

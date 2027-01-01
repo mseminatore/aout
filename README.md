@@ -74,6 +74,7 @@ Usage: ld [options] file1.o [file2.o ...]
 
 Links object files left-to-right using `aout_link`. Data follows text and bss follows
 data. All files must be for the same target machine, which sets the byte order.
+The output is an executable: it records its segment addresses, and cannot be linked again.
 
 ### `ar` — create and manage static libraries
 

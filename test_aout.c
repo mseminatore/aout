@@ -207,17 +207,13 @@ static void test_linking(void)
 }
 
 // Every truncation of an object file must be rejected or read safely
-static void test_damaged_files(void)
+static void test_damaged_file(aout_object_file_t *obj, int symbols_at)
 {
-	aout_object_file_t *obj = MODULE_6809(0xBD, 0x00, 0x00);
 	uint8_t image[256];
 	size_t size, n;
 	int accepted = 0;
 	FILE *f;
 
-	SUITE("Damaged Files");
-
-	text_reloc(obj, 1, add_symbol(obj, "F", IMPORT, 0), 1, 1, 0);
 	TEST(aout_write_file_named(obj, "test_output.o") == AOUT_OK);
 	f = fopen("test_output.o", "rb");
 	size = fread(image, 1, sizeof(image), f);
@@ -238,7 +234,7 @@ static void test_damaged_files(void)
 	COMMENT("Bad magic, negative size, bad name offset...");
 	for (n = 0; n < 3; n++)
 	{
-		static const size_t offsets[] = { 0, 7, 32 + 3 + 8 + 1 };
+		const size_t offsets[] = { 0, 7, symbols_at + 1 };
 		uint8_t saved = image[offsets[n]];
 		image[offsets[n]] = 0xFF;
 		f = fopen("test_output.o", "wb");
@@ -249,6 +245,48 @@ static void test_damaged_files(void)
 	}
 
 	aout_free(obj);
+}
+
+static void test_damaged_files(void)
+{
+	aout_object_file_t *obj = MODULE_6809(0xBD, 0x00, 0x00), *out = aout_create();
+
+	SUITE("Damaged Files");
+
+	COMMENT("Object file...");
+	text_reloc(obj, 1, add_symbol(obj, "F", IMPORT, 0), 1, 1, 0);
+	test_damaged_file(obj, 32 + 3 + 8);
+
+	COMMENT("Executable...");
+	obj = MODULE_6809(0x39);
+	add_symbol(obj, "F", GLOBAL_TEXT, 0);
+	TEST(link2(out, obj, MODULE_6809(0x39), 0x1000) == AOUT_OK);
+	test_damaged_file(out, 32 + 12 + 2);
+}
+
+// Linked programs keep their addresses, and cannot be linked again
+static void test_executables(void)
+{
+	aout_object_file_t *out = aout_create(), *in = aout_create();
+	aout_object_file_t *a = MODULE_6809(0x39);
+
+	SUITE("Executables");
+
+	aout_add_data(a, 0xAA);
+	TEST(!aout_is_executable(a));
+	TEST(link2(out, a, MODULE_6809(0x12), 0x1000) == AOUT_OK);
+	TEST(aout_is_executable(out) && aout_get_machine(out) == AOUT_MACH_6809);
+
+	TEST(aout_write_file_named(out, "test_output.o") == AOUT_OK);
+	TEST(aout_read_file_named(in, "test_output.o") == AOUT_OK);
+	TEST(aout_is_executable(in) && aout_is_valid(in));
+	TEST(aout_get_text_base(in) == 0x1000);
+	TEST(aout_get_data_base(in) == 0x1002);
+	TEST(aout_get_bss_base(in) == 0x1003);
+	TEST(TEXT_IS(in, 0x39, 0x12) && aout_data_ptr(in)[0] == 0xAA);
+
+	TEST(link2(out, in, MODULE_6809(0x39), 0) == AOUT_ERROR_FORMAT);
+	aout_free(out);
 }
 
 void test_main(int argc, char *argv[])
@@ -421,6 +459,7 @@ void test_main(int argc, char *argv[])
 	TEST(aout_get_bss_size(obj2) == 0);
 	
 	test_linking();
+	test_executables();
 	test_damaged_files();
 	
 	// === Cleanup ===
