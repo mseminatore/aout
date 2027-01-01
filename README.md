@@ -65,15 +65,22 @@ With no flags, `strip` removes the symbol table only (standard Unix behavior).
 ### `ld` — link object files
 
 ```
-Usage: ld [options] file1.o [file2.o ...]
+Usage: ld [options] file1.o [file2.o ...] [library.a ...]
 
   -o outfile    output filename (default: a.out)
   -b addr       base address for text segment (default: 0)
+  -d addr       base address for data segment (default: after text)
+  -u addr       base address for bss segment (default: after data)
   -e symbol     entry point (default: that of the first file)
 ```
 
 Links object files left-to-right using `aout_link`. Data follows text and bss follows
 data. All files must be for the same target machine, which sets the byte order.
+
+Files made by `ar` are libraries. Only members that define a symbol the program needs
+are linked, so unused ones take no space. The order of libraries on the command line
+does not matter, except that the first one to define a symbol is used.
+
 The output is an executable: it records its segment addresses, and cannot be linked again.
 
 ### `ar` — create and manage static libraries
@@ -99,8 +106,9 @@ ar x  libfoo.a foo.o         # extract one member
 ar d  libfoo.a bar.o         # delete a member
 ```
 
-Uses the standard System V ar format, compatible with `ar(1)` and linkers that
-consume `.a` static libraries.
+Uses the System V ar format, compatible with `ar(1)` and linkers that
+consume `.a` static libraries. Member names can have up to 15 characters.
+Archives made by the `ar` that comes with macOS are not supported.
 
 ## C API Example
 
