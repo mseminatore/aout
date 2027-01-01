@@ -225,6 +225,7 @@ int aout_write_file(aout_object_file_t *obj, FILE *fptr);
 int aout_write_file_named(aout_object_file_t *obj, const char *name);
 int aout_read_file(aout_object_file_t *obj, FILE *fptr);
 int aout_read_file_named(aout_object_file_t *obj, const char *name);
+int aout_read_memory(aout_object_file_t *obj, const uint8_t *data, size_t size);
 
 // Stripping options
 void aout_strip_symbols(aout_object_file_t *obj);
@@ -293,6 +294,33 @@ typedef struct aout_link_options_t
 // global symbols, with values relative to the segment bases. options may be NULL.
 int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t module_count,
 	const aout_link_options_t *options);
+
+// A growable list of object files, which owns them
+typedef struct aout_object_list_t
+{
+	aout_object_file_t **data;
+	size_t size;
+	size_t capacity;
+} aout_object_list_t;
+
+// What to link: modules are always included, library members only if needed.
+// Initialize to zero.
+typedef struct aout_link_set_t
+{
+	aout_object_list_t modules;
+	aout_object_list_t library;
+} aout_link_set_t;
+
+// Add an object file to the modules, or the members of an ar archive to the library
+int aout_link_set_add_file(aout_link_set_t *set, const char *name);
+
+// Move library members that define a symbol needed by entry (may be NULL) or by
+// the modules, including those just moved, to the end of the modules. If several
+// members define a symbol the first is used. Symbols that are still undefined are
+// left for aout_link() to report.
+int aout_link_set_resolve(aout_link_set_t *set, const char *entry);
+
+void aout_link_set_free(aout_link_set_t *set);
 
 // Debug output
 void aout_dump_header(aout_object_file_t *obj, FILE *f);

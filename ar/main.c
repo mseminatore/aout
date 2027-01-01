@@ -37,27 +37,33 @@ typedef char ar_header_size_check[(sizeof(ar_header_t) == AR_HDR_SIZE) ? 1 : -1]
 /* Header helpers                                                       */
 /* ------------------------------------------------------------------ */
 
+/* Write text to a header field, which is padded with spaces and not terminated */
+static void ar_set_field(char *field, size_t size, const char *text)
+{
+	size_t len = strlen(text);
+	memset(field, ' ', size);
+	memcpy(field, text, len < size ? len : size);
+}
+
 /* Fill an ar_header_t for a member named 'name' with 'data_size' bytes */
 static void ar_fill_header(ar_header_t *hdr, const char *name, long data_size)
 {
 	const char *base;
-	time_t now = time(NULL);
-
-	memset(hdr, ' ', sizeof(*hdr));
-	memcpy(hdr->fmag, AR_FMAG, AR_FMAG_LEN);
+	char buf[32];
 
 	/* Use just the basename */
 	base = strrchr(name, '/');
 	base = base ? base + 1 : name;
 
-	snprintf(hdr->name, sizeof(hdr->name), "%-15s/", base);
-	snprintf(hdr->date, sizeof(hdr->date), "%-12ld", (long)now);
-	snprintf(hdr->uid,  sizeof(hdr->uid),  "%-6d",   0);
-	snprintf(hdr->gid,  sizeof(hdr->gid),  "%-6d",   0);
-	snprintf(hdr->mode, sizeof(hdr->mode), "%-8o",   0100644);
-	snprintf(hdr->size, sizeof(hdr->size), "%-10ld",  data_size);
-
-	/* snprintf null-terminates; restore trailing space in fmag area */
+	snprintf(buf, sizeof(buf), "%.*s/", AR_NAME_MAX, base);
+	ar_set_field(hdr->name, sizeof(hdr->name), buf);
+	snprintf(buf, sizeof(buf), "%ld", (long)time(NULL));
+	ar_set_field(hdr->date, sizeof(hdr->date), buf);
+	ar_set_field(hdr->uid, sizeof(hdr->uid), "0");
+	ar_set_field(hdr->gid, sizeof(hdr->gid), "0");
+	ar_set_field(hdr->mode, sizeof(hdr->mode), "100644");
+	snprintf(buf, sizeof(buf), "%ld", data_size);
+	ar_set_field(hdr->size, sizeof(hdr->size), buf);
 	memcpy(hdr->fmag, AR_FMAG, AR_FMAG_LEN);
 }
 
@@ -65,8 +71,9 @@ static void ar_fill_header(ar_header_t *hdr, const char *name, long data_size)
 static void ar_get_name(const ar_header_t *hdr, char *out, size_t outsz)
 {
 	size_t i;
-	strncpy(out, hdr->name, outsz - 1);
-	out[outsz - 1] = '\0';
+	size_t n = sizeof(hdr->name) < outsz - 1 ? sizeof(hdr->name) : outsz - 1;
+	memcpy(out, hdr->name, n);
+	out[n] = '\0';
 	/* strip '/' terminator */
 	for (i = 0; i < outsz && out[i]; i++)
 	{
@@ -86,7 +93,7 @@ static void ar_get_name(const ar_header_t *hdr, char *out, size_t outsz)
 static long ar_get_size(const ar_header_t *hdr)
 {
 	char buf[11];
-	strncpy(buf, hdr->size, 10);
+	memcpy(buf, hdr->size, 10);
 	buf[10] = '\0';
 	return strtol(buf, NULL, 10);
 }
@@ -216,6 +223,14 @@ static int cmd_replace(const char *archive, char **files, int nfiles, int verbos
 
 	for (i = 0; i < nfiles; i++)
 	{
+		const char *base = strrchr(files[i], '/');
+		base = base ? base + 1 : files[i];
+		if (strlen(base) > AR_NAME_MAX)
+		{
+			fprintf(stderr, "error: name '%s' is longer than %d characters\n", base, AR_NAME_MAX);
+			rc = 1; goto done;
+		}
+
 		if (load_file(files[i], &fdata[i], &fsizes[i]) != 0)
 		{
 			fprintf(stderr, "error: cannot read '%s': %s\n", files[i], strerror(errno));
@@ -372,7 +387,7 @@ static int cmd_list(const char *archive, char **names, int nnames, int verbose)
 				long mtime = strtol(hdr.date, NULL, 10);
 				time_t t = (time_t)mtime;
 				strftime(date_buf, sizeof(date_buf), "%b %e %H:%M %Y", localtime(&t));
-				printf("%s %8ld %s %s\n", hdr.mode, msize, date_buf, mname);
+				printf("%.8s %8ld %s %s\n", hdr.mode, msize, date_buf, mname);
 			}
 			else
 			{

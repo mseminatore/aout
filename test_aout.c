@@ -289,6 +289,104 @@ static void test_executables(void)
 	aout_free(out);
 }
 
+// Append a file to an archive, padded to an even size
+static void add_member(FILE *ar, const char *name, const char *file)
+{
+	uint8_t buf[512];
+	FILE *f = fopen(file, "rb");
+	size_t size = fread(buf, 1, sizeof(buf), f);
+	fclose(f);
+	fprintf(ar, "%-16s%-12d%-6d%-6d%-8d%-10d`\n", name, 0, 0, 0, 100644, (int)size);
+	fwrite(buf, 1, size, ar);
+	if (size & 1) fputc('\n', ar);
+}
+
+// A one byte module that defines one symbol and needs another (may be NULL)
+static void write_module(uint8_t code, const char *defines, const char *needs)
+{
+	aout_object_file_t *obj = make_module(AOUT_MACH_6809, &code, 1);
+	if (defines) add_symbol(obj, defines, GLOBAL_TEXT, 0);
+	if (needs) add_symbol(obj, needs, IMPORT, 0);
+	aout_write_file_named(obj, "test_output.o");
+	aout_free(obj);
+}
+
+static void test_libraries(void)
+{
+	aout_object_file_t *out = aout_create();
+	aout_link_set_t set;
+	uint8_t image[2048];
+	size_t size, n;
+	int accepted = 0;
+	FILE *f;
+
+	SUITE("Libraries");
+
+	// Two libraries that need each other, with an index and a long name table
+	f = fopen("test_lib1.a", "wb");
+	fputs("!<arch>\n", f);
+	write_module(0, "INDEX", NULL);
+	add_member(f, "/", "test_output.o");
+	add_member(f, "//", "test_output.o");
+	write_module(0x01, "UNUSED", "MISSING");
+	add_member(f, "unused.o/", "test_output.o");
+	write_module(0x02, "A", "B");
+	add_member(f, "a.o/", "test_output.o");
+	write_module(0x04, "C", NULL);
+	add_member(f, "c.o", "test_output.o");  // Without a slash, as BSD does
+	fclose(f);
+
+	f = fopen("test_lib2.a", "wb");
+	fputs("!<arch>\n", f);
+	write_module(0x03, "B", "C");
+	add_member(f, "b.o/", "test_output.o");
+	write_module(0x05, "A", NULL);  // Also in the first library
+	add_member(f, "a2.o/", "test_output.o");
+	fclose(f);
+
+	COMMENT("Only needed members are linked, in any order...");
+	memset(&set, 0, sizeof(set));
+	write_module(0x12, "MAIN", "A");
+	TEST(aout_link_set_add_file(&set, "test_lib1.a") == AOUT_OK);
+	TEST(aout_link_set_add_file(&set, "test_output.o") == AOUT_OK);
+	TEST(aout_link_set_add_file(&set, "test_lib2.a") == AOUT_OK);
+	TEST(set.modules.size == 1 && set.library.size == 5);
+	TEST(aout_link_set_resolve(&set, NULL) == AOUT_OK);
+	TEST(set.modules.size == 4);
+	TEST(strcmp(set.modules.data[3]->filename, "test_lib1.a(c.o)") == 0);
+	TEST(strcmp(set.modules.data[1]->filename, "test_lib1.a(a.o)") == 0);
+	TEST(aout_link(out, set.modules.data, set.modules.size, NULL) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x12, 0x02, 0x03, 0x04));
+	aout_link_set_free(&set);
+
+	COMMENT("Entry point from a library...");
+	TEST(aout_link_set_add_file(&set, "test_lib1.a") == AOUT_OK);
+	TEST(aout_link_set_resolve(&set, NULL) == AOUT_OK && set.modules.size == 0);
+	TEST(aout_link_set_resolve(&set, "C") == AOUT_OK && set.modules.size == 1);
+	aout_link_set_free(&set);
+
+	COMMENT("Bad files...");
+	TEST(aout_link_set_add_file(&set, "test_missing.a") == AOUT_ERROR_FILE);
+
+	// Truncated archives, except between members or without the final padding
+	f = fopen("test_lib2.a", "rb");
+	size = fread(image, 1, sizeof(image), f);
+	fclose(f);
+	for (n = 8; n < size; n++)
+	{
+		f = fopen("test_lib2.a", "wb");
+		fwrite(image, 1, n, f);
+		fclose(f);
+		if (aout_link_set_add_file(&set, "test_lib2.a") == AOUT_OK) accepted++;
+		aout_link_set_free(&set);
+	}
+	TEST(accepted <= 4);
+
+	remove("test_lib1.a");
+	remove("test_lib2.a");
+	aout_free(out);
+}
+
 void test_main(int argc, char *argv[])
 {
 	(void)argc;  // Unused
@@ -460,6 +558,7 @@ void test_main(int argc, char *argv[])
 	
 	test_linking();
 	test_executables();
+	test_libraries();
 	test_damaged_files();
 	
 	// === Cleanup ===

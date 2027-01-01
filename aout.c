@@ -1066,38 +1066,55 @@ int aout_read_file_named(aout_object_file_t *obj, const char *name)
 	return result;
 }
 
-static int read_bytes(byte_array_t *arr, int32_t count, FILE *fptr)
+// Object file data that has not been read yet
+typedef struct reader_t
 {
-	int32_t i;
-	for (i = 0; i < count; i++)
-	{
-		int c = fgetc(fptr);
-		if (c == EOF) return AOUT_ERROR_FORMAT;
-		if (byte_array_push(arr, (uint8_t)c) != AOUT_OK) return AOUT_ERROR_MEMORY;
-	}
-	return AOUT_OK;
+	const uint8_t *data;
+	size_t left;
+} reader_t;
+
+// Take the next size bytes, returns NULL if there are not enough
+static const uint8_t* take(reader_t *r, size_t size)
+{
+	const uint8_t *p = r->data;
+	if (size > r->left) return NULL;
+	r->data += size;
+	r->left -= size;
+	return p;
 }
 
-static int read_relocs(reloc_array_t *arr, int32_t count, FILE *fptr)
+static int read_bytes(byte_array_t *arr, size_t size, reader_t *r)
+{
+	const uint8_t *p = take(r, size);
+	if (!p) return AOUT_ERROR_FORMAT;
+	byte_array_insert_range(arr, p, size);
+	return arr->size == size ? AOUT_OK : AOUT_ERROR_MEMORY;
+}
+
+static int read_relocs(reloc_array_t *arr, int32_t count, reader_t *r)
 {
 	int32_t i;
 	for (i = 0; i < count; i++)
 	{
 		aout_relocation_entry_t re;
-		if (fread(&re, sizeof(re), 1, fptr) != 1) return AOUT_ERROR_FORMAT;
+		const uint8_t *p = take(r, sizeof(re));
+		if (!p) return AOUT_ERROR_FORMAT;
+		memcpy(&re, p, sizeof(re));
 		if (reloc_array_push(arr, &re) != AOUT_OK) return AOUT_ERROR_MEMORY;
 	}
 	return AOUT_OK;
 }
 
-static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr)
+static int read_contents(aout_object_file_t *obj, reader_t *r)
 {
 	const aout_header_t *h = &obj->header;
+	const uint8_t *p, *syms;
 	int32_t i;
-	int c, err;
+	int err;
 
-	if (fread(&obj->header, sizeof(obj->header), 1, fptr) != 1)
+	if (!(p = take(r, sizeof(obj->header))))
 		return AOUT_ERROR_FORMAT;
+	memcpy(&obj->header, p, sizeof(obj->header));
 
 	if (!is_known_magic(h->a_magic) || h->a_text < 0 || h->a_data < 0 || h->a_bss < 0 ||
 		h->a_trsize < 0 || h->a_drsize < 0 ||
@@ -1107,27 +1124,26 @@ static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr
 	if (aout_is_executable(obj))
 	{
 		aout_bases_t bases;
-		if (fread(&bases, sizeof(bases), 1, fptr) != 1)
+		if (!(p = take(r, sizeof(bases))))
 			return AOUT_ERROR_FORMAT;
+		memcpy(&bases, p, sizeof(bases));
 		obj->text_base = bases.text;
 		obj->data_base = bases.data;
 		obj->bss_base = bases.bss;
 	}
 
-	if ((err = read_bytes(obj->text_segment, h->a_text, fptr)) != AOUT_OK ||
-		(err = read_bytes(obj->data_segment, h->a_data, fptr)) != AOUT_OK ||
-		(err = read_relocs(obj->text_relocs, h->a_trsize, fptr)) != AOUT_OK ||
-		(err = read_relocs(obj->data_relocs, h->a_drsize, fptr)) != AOUT_OK ||
-		(err = read_bytes(syms, h->a_syms * (int32_t)sizeof(aout_symbol_t), fptr)) != AOUT_OK)
+	if ((err = read_bytes(obj->text_segment, h->a_text, r)) != AOUT_OK ||
+		(err = read_bytes(obj->data_segment, h->a_data, r)) != AOUT_OK ||
+		(err = read_relocs(obj->text_relocs, h->a_trsize, r)) != AOUT_OK ||
+		(err = read_relocs(obj->data_relocs, h->a_drsize, r)) != AOUT_OK)
 		return err;
 
+	if (!(syms = take(r, (size_t)h->a_syms * sizeof(aout_symbol_t))))
+		return AOUT_ERROR_FORMAT;
+
 	// The string table is the rest of the file
-	while ((c = fgetc(fptr)) != EOF)
-	{
-		if (byte_array_push(obj->string_table, (uint8_t)c) != AOUT_OK)
-			return AOUT_ERROR_MEMORY;
-	}
-	if (ferror(fptr)) return AOUT_ERROR_FILE;
+	if ((err = read_bytes(obj->string_table, r->left, r)) != AOUT_OK)
+		return err;
 
 	// Every name must be terminated
 	if (obj->string_table->size > 0 && obj->string_table->data[obj->string_table->size - 1] != 0)
@@ -1140,7 +1156,7 @@ static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr
 		const char *name;
 		size_t *index_ptr;
 
-		memcpy(&sym, syms->data + (size_t)i * sizeof(sym), sizeof(sym));
+		memcpy(&sym, syms + (size_t)i * sizeof(sym), sizeof(sym));
 		if (sym.name_offset >= obj->string_table->size)
 			return AOUT_ERROR_FORMAT;
 
@@ -1166,9 +1182,43 @@ static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr
 	return AOUT_OK;
 }
 
+int aout_read_memory(aout_object_file_t *obj, const uint8_t *data, size_t size)
+{
+	reader_t r;
+	int result;
+
+	aout_clear(obj);
+
+	r.data = data;
+	r.left = size;
+	result = read_contents(obj, &r);
+
+	if (result != AOUT_OK)
+		aout_clear(obj);
+	return result;
+}
+
+// Read the rest of a file into memory, returns NULL on error
+static byte_array_t* read_all(FILE *fptr)
+{
+	byte_array_t *arr = byte_array_create();
+	int c, err = AOUT_OK;
+
+	if (!arr) return NULL;
+	while (err == AOUT_OK && (c = fgetc(fptr)) != EOF)
+		err = byte_array_push(arr, (uint8_t)c);
+
+	if (err != AOUT_OK || ferror(fptr))
+	{
+		byte_array_free(arr);
+		return NULL;
+	}
+	return arr;
+}
+
 int aout_read_file(aout_object_file_t *obj, FILE *fptr)
 {
-	byte_array_t *syms;
+	byte_array_t *contents;
 	int result;
 
 	assert(fptr != NULL);
@@ -1176,15 +1226,232 @@ int aout_read_file(aout_object_file_t *obj, FILE *fptr)
 
 	aout_clear(obj);
 
-	syms = byte_array_create();
-	if (!syms) return AOUT_ERROR_MEMORY;
+	contents = read_all(fptr);
+	if (!contents) return AOUT_ERROR_FILE;
 
-	result = read_contents(obj, syms, fptr);
-	byte_array_free(syms);
+	result = aout_read_memory(obj, contents->data, contents->size);
+	byte_array_free(contents);
+	return result;
+}
+
+// === Libraries ===
+
+#define AR_MAGIC "!<arch>\n"
+#define AR_MAGIC_SIZE 8
+
+// Archive member header, all fields are text padded with spaces
+typedef struct ar_header_t
+{
+	char name[16];
+	char date[12];
+	char uid[6];
+	char gid[6];
+	char mode[8];
+	char size[10];
+	char end[2];
+} ar_header_t;
+
+typedef char ar_header_size_check[(sizeof(ar_header_t) == 60) ? 1 : -1];
+
+static int object_list_push(aout_object_list_t *list, aout_object_file_t *obj)
+{
+	if (list->size >= list->capacity)
+	{
+		size_t new_capacity = list->capacity == 0 ? 16 : list->capacity * 2;
+		aout_object_file_t **new_data = (aout_object_file_t**)realloc(
+			list->data, new_capacity * sizeof(aout_object_file_t*));
+		if (!new_data) return AOUT_ERROR_MEMORY;
+
+		list->data = new_data;
+		list->capacity = new_capacity;
+	}
+
+	list->data[list->size++] = obj;
+	return AOUT_OK;
+}
+
+static void object_list_free(aout_object_list_t *list)
+{
+	size_t i;
+	for (i = 0; i < list->size; i++)
+		aout_free(list->data[i]);
+	free(list->data);
+	memset(list, 0, sizeof(*list));
+}
+
+// Read an object file from memory and add it to a list
+static int object_list_read(aout_object_list_t *list, const uint8_t *data, size_t size, const char *name)
+{
+	aout_object_file_t *obj = aout_create();
+	int result;
+
+	if (!obj) return AOUT_ERROR_MEMORY;
+
+	result = aout_read_memory(obj, data, size);
+	if (result != AOUT_OK)
+		fprintf(stderr, "Error: %s: not a valid object file!\n", name);
+	else
+	{
+		obj->filename = strdup(name);
+		result = object_list_push(list, obj);
+	}
 
 	if (result != AOUT_OK)
-		aout_clear(obj);
+		aout_free(obj);
 	return result;
+}
+
+// Parse a decimal field, returns 0 if it is malformed
+static int parse_ar_size(const char *field, size_t len, size_t *value)
+{
+	size_t i;
+	*value = 0;
+	for (i = 0; i < len && isdigit((unsigned char)field[i]); i++)
+		*value = *value * 10 + (size_t)(field[i] - '0');
+	return i > 0;
+}
+
+static int read_archive(aout_object_list_t *list, reader_t *r, const char *archive)
+{
+	while (r->left > 0)
+	{
+		const ar_header_t *h = (const ar_header_t*)take(r, sizeof(ar_header_t));
+		const uint8_t *data;
+		size_t size, len;
+		char *name;
+		int result;
+
+		if (!h || h->end[0] != '`' || h->end[1] != '\n' ||
+			!parse_ar_size(h->size, sizeof(h->size), &size) || !(data = take(r, size)))
+		{
+			fprintf(stderr, "Error: %s: damaged archive!\n", archive);
+			return AOUT_ERROR_FORMAT;
+		}
+
+		if (strncmp(h->name, "#1/", 3) == 0)
+		{
+			fprintf(stderr, "Error: %s: BSD and macOS archives are not supported, use the ar tool from aout!\n", archive);
+			return AOUT_ERROR_FORMAT;
+		}
+
+		// Members start at even offsets, the last one may not be padded
+		if (size & 1)
+			take(r, 1);
+
+		// Skip the symbol index and long name table that some tools add
+		if (h->name[0] == '/' && !isdigit((unsigned char)h->name[1]))
+			continue;
+		if (strncmp(h->name, "__.SYMDEF", 9) == 0)
+			continue;
+
+		// The name ends with a slash or spaces
+		for (len = 0; len < sizeof(h->name) && h->name[len] && (len == 0 || h->name[len] != '/'); len++)
+			;
+		while (len > 0 && h->name[len - 1] == ' ')
+			len--;
+
+		name = (char*)malloc(strlen(archive) + len + 3);
+		if (!name) return AOUT_ERROR_MEMORY;
+		sprintf(name, "%s(%.*s)", archive, (int)len, h->name);
+
+		result = object_list_read(list, data, size, name);
+		free(name);
+		if (result != AOUT_OK) return result;
+	}
+	return AOUT_OK;
+}
+
+int aout_link_set_add_file(aout_link_set_t *set, const char *name)
+{
+	FILE *f = fopen(name, "rb");
+	byte_array_t *contents;
+	int result;
+
+	if (!f)
+	{
+		fprintf(stderr, "Error: cannot open '%s'!\n", name);
+		return AOUT_ERROR_FILE;
+	}
+	contents = read_all(f);
+	fclose(f);
+	if (!contents) return AOUT_ERROR_FILE;
+
+	if (contents->size >= AR_MAGIC_SIZE && memcmp(contents->data, AR_MAGIC, AR_MAGIC_SIZE) == 0)
+	{
+		reader_t r;
+		r.data = contents->data + AR_MAGIC_SIZE;
+		r.left = contents->size - AR_MAGIC_SIZE;
+		result = read_archive(&set->library, &r, name);
+	}
+	else
+		result = object_list_read(&set->modules, contents->data, contents->size, name);
+
+	byte_array_free(contents);
+	return result;
+}
+
+// Find the first object that defines a global symbol, returns list->size if none
+static size_t find_definition(const aout_object_list_t *list, const char *name)
+{
+	size_t i;
+	for (i = 0; i < list->size; i++)
+	{
+		aout_symbol_t sym;
+		if (aout_find_symbol(list->data[i], name, &sym) &&
+			(sym.type & AOUT_SET_EXTERN) && !(sym.type & AOUT_SET_UNDEFINED))
+			break;
+	}
+	return i;
+}
+
+// Make sure a symbol is defined by the modules if the library has it
+static int resolve_symbol(aout_link_set_t *set, const char *name)
+{
+	aout_object_list_t *library = &set->library;
+	size_t i;
+	int result;
+
+	if (find_definition(&set->modules, name) < set->modules.size)
+		return AOUT_OK;
+
+	i = find_definition(library, name);
+	if (i == library->size)
+		return AOUT_OK;
+
+	result = object_list_push(&set->modules, library->data[i]);
+	if (result != AOUT_OK) return result;
+
+	library->size--;
+	memmove(&library->data[i], &library->data[i + 1], (library->size - i) * sizeof(library->data[0]));
+	return AOUT_OK;
+}
+
+int aout_link_set_resolve(aout_link_set_t *set, const char *entry)
+{
+	size_t m, i;
+	int result;
+
+	if (entry && (result = resolve_symbol(set, entry)) != AOUT_OK)
+		return result;
+
+	// The list grows as members are added, so their symbols are resolved too
+	for (m = 0; m < set->modules.size; m++)
+	{
+		const symbol_table_t *tbl = set->modules.data[m]->symbol_table;
+		for (i = 0; i < tbl->size; i++)
+		{
+			if ((tbl->data[i].symbol.type & AOUT_SET_UNDEFINED) &&
+				(result = resolve_symbol(set, tbl->data[i].name)) != AOUT_OK)
+				return result;
+		}
+	}
+	return AOUT_OK;
+}
+
+void aout_link_set_free(aout_link_set_t *set)
+{
+	object_list_free(&set->modules);
+	object_list_free(&set->library);
 }
 
 // === Debug/Dump functions ===

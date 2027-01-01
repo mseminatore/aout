@@ -4,16 +4,41 @@
 #include <string.h>
 
 static const char *g_output  = "a.out";
-static uint32_t    g_base    = 0;
-static const char *g_entry   = NULL;
+static aout_link_options_t g_options;
 
 static void usage(void)
 {
-	puts("\nusage: ld [options] file1.o [file2.o ...]\n");
+	puts("\nusage: ld [options] file1.o [file2.o ...] [library.a ...]\n");
 	puts("-o outfile\tset output filename (default: a.out)");
 	puts("-b addr\t\tset text segment base address (default: 0)");
+	puts("-d addr\t\tset data segment base address (default: after text)");
+	puts("-u addr\t\tset bss (uninitialized data) base address (default: after data)");
 	puts("-e symbol\tset entry point (default: that of the first file)\n");
 	exit(0);
+}
+
+/* Returns the argument of an option, which must be present */
+static const char *option_arg(int argc, char *argv[], int *i, const char *what)
+{
+	if (*i + 1 >= argc)
+	{
+		fprintf(stderr, "error: %s requires %s\n", argv[*i], what);
+		exit(1);
+	}
+	return argv[++*i];
+}
+
+static uint32_t address_arg(int argc, char *argv[], int *i)
+{
+	const char *arg = option_arg(argc, argv, i, "an address");
+	char *end;
+	unsigned long address = strtoul(arg, &end, 0);
+	if (end == arg || *end)
+	{
+		fprintf(stderr, "error: bad address '%s'\n", arg);
+		exit(1);
+	}
+	return (uint32_t)address;
 }
 
 /* Returns index of first non-option argument */
@@ -25,28 +50,21 @@ static int parse_opts(int argc, char *argv[])
 		switch (argv[i][1])
 		{
 		case 'o':
-			if (i + 1 >= argc)
-			{
-				fputs("error: -o requires a filename\n", stderr);
-				exit(1);
-			}
-			g_output = argv[++i];
-			break;
-		case 'b':
-			if (i + 1 >= argc)
-			{
-				fputs("error: -b requires an address\n", stderr);
-				exit(1);
-			}
-			g_base = (uint32_t)strtoul(argv[++i], NULL, 0);
+			g_output = option_arg(argc, argv, &i, "a filename");
 			break;
 		case 'e':
-			if (i + 1 >= argc)
-			{
-				fputs("error: -e requires a symbol\n", stderr);
-				exit(1);
-			}
-			g_entry = argv[++i];
+			g_options.entry = option_arg(argc, argv, &i, "a symbol");
+			break;
+		case 'b':
+			g_options.text_base = address_arg(argc, argv, &i);
+			break;
+		case 'd':
+			g_options.data_base = address_arg(argc, argv, &i);
+			g_options.has_data_base = 1;
+			break;
+		case 'u':
+			g_options.bss_base = address_arg(argc, argv, &i);
+			g_options.has_bss_base = 1;
 			break;
 		default:
 			fprintf(stderr, "Unknown option: %s\n", argv[i]);
@@ -71,42 +89,39 @@ int main(int argc, char *argv[])
 
 	puts("Linking...");
 
-	size_t count = (size_t)(argc - first_file);
-	aout_object_file_t **modules = calloc(count, sizeof(*modules));
+	aout_link_set_t set = {0};
 	aout_object_file_t *result = aout_create();
-	aout_link_options_t options = {0};
 	int status = 1;
-	size_t i;
+	int i, rc;
+	size_t m;
 
-	if (!modules || !result)
+	if (!result)
 	{
 		fputs("error: out of memory\n", stderr);
 		goto done;
 	}
 
-	for (i = 0; i < count; i++)
+	for (i = first_file; i < argc; i++)
 	{
-		const char *name = argv[first_file + (int)i];
-
-		modules[i] = aout_create();
-		if (!modules[i])
+		if (aout_link_set_add_file(&set, argv[i]) != AOUT_OK)
 		{
-			fputs("error: out of memory\n", stderr);
-			goto done;
-		}
-
-		printf("  %s\n", name);
-		if (aout_read_file_named(modules[i], name) != AOUT_OK)
-		{
-			fprintf(stderr, "error: cannot read '%s'\n", name);
+			fprintf(stderr, "error: cannot read '%s'\n", argv[i]);
 			goto done;
 		}
 	}
 
-	options.text_base = g_base;
-	options.entry = g_entry;
+	rc = aout_link_set_resolve(&set, g_options.entry);
+	if (rc == AOUT_OK && set.modules.size == 0)
+	{
+		fputs("error: nothing to link, only libraries given\n", stderr);
+		goto done;
+	}
 
-	int rc = aout_link(result, modules, count, &options);
+	for (m = 0; m < set.modules.size; m++)
+		printf("  %s\n", set.modules.data[m]->filename);
+
+	if (rc == AOUT_OK)
+		rc = aout_link(result, set.modules.data, set.modules.size, &g_options);
 	if (rc != AOUT_OK)
 	{
 		fprintf(stderr, "error: link failed (%d)\n", rc);
@@ -123,9 +138,7 @@ int main(int argc, char *argv[])
 	status = 0;
 
 done:
-	for (i = 0; modules && i < count; i++)
-		aout_free(modules[i]);
-	free(modules);
+	aout_link_set_free(&set);
 	aout_free(result);
 	return status;
 }
