@@ -106,6 +106,18 @@ enum
 // module's part of the segment given by index. P is the address of the field
 // itself, so a CPU that branches relative to the end of the instruction needs
 // an addend of minus the field size (when the field is last).
+//
+// That is for AOUT_RELOC_VALUE, which must fit in the field. The other kinds
+// store part of it: AOUT_RELOC_LOW the low bits, as many as the field has, and
+// AOUT_RELOC_HIGH the bits above those. For a large addend to AOUT_RELOC_HIGH,
+// refer to a local symbol that includes it.
+enum
+{
+	AOUT_RELOC_VALUE = 0,
+	AOUT_RELOC_LOW = 1,
+	AOUT_RELOC_HIGH = 2
+};
+
 typedef struct aout_relocation_entry_t
 {
 	uint32_t	address;		// offset within the segment (data or text) of the relocation item
@@ -113,7 +125,7 @@ typedef struct aout_relocation_entry_t
 				pcrel : 1,		// is the address relative to PC
 				length : 2,		// byte size of the entry 0,1,2,3 = 1,2,4,8
 				external : 1,	// is the symbol external to this segment
-				spare : 4;		// must be 0, reserved for target-specific relocation kinds
+				kind : 4;		// one of AOUT_RELOC_xxx
 } aout_relocation_entry_t;
 
 // Validate the size of the relocation entry struct

@@ -162,6 +162,21 @@ static void test_linking(void)
 	TEST(TEXT_IS(out, 0x08, 0x00, 0x00, 0x80, 0x13, 0x00, 0x00, 0x00));
 	TEST(aout_get_entry_point(out) == 0x80000000u);
 
+	COMMENT("Low and high parts, with a carry from the addend...");
+	a = MODULE_6809(0x86, 0x02, 0xC6, 0x02, 0x86, 0xFF, 0x86, 0x00);	// high F+2, low F+2, high F-1, high local
+	for (i = 0; i < 4; i++)
+	{
+		static const uint32_t kinds[] = { AOUT_RELOC_HIGH, AOUT_RELOC_LOW, AOUT_RELOC_HIGH, AOUT_RELOC_HIGH };
+		uint32_t index = i < 3 ? add_symbol(a, "F", IMPORT, 0) : add_symbol(a, ".LOCAL", AOUT_SET_TEXT, 0x1234);
+		r = make_reloc(i * 2 + 1, index, 0, 1, 0);
+		r.kind = kinds[i];
+		aout_add_text_relocation(a, &r);
+	}
+	b = MODULE_6809(0x39);
+	add_symbol(b, "F", GLOBAL_TEXT, 0);
+	TEST(link2(out, a, b, 0x10F6) == AOUT_OK);		// F is $10FE
+	TEST(TEXT_IS(out, 0x86, 0x11, 0xC6, 0x00, 0x86, 0x10, 0x86, 0x23, 0x39));
+
 	SUITE("Link Errors");
 
 	a = MODULE_6809(0x39);
@@ -198,7 +213,7 @@ static void test_linking(void)
 		if (i == 1) r.index = 3;				// no such segment
 		if (i == 2) { r.external = 1; r.index = 7; }	// no such symbol
 		if (i == 3) r.length = 3;				// unsupported size
-		if (i == 4) r.spare = 1;				// unsupported kind
+		if (i == 4) r.kind = 3;				// unsupported kind
 		aout_add_text_relocation(a, &r);
 		TEST(link2(out, a, MODULE_6809(0x39), 0) == AOUT_ERROR_BAD_RELOCATION);
 	}

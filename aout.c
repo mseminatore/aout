@@ -845,7 +845,8 @@ static void relocate_segment(link_state_t *ls, size_t m, const char *segment, co
 		int64_t value;
 		int err;
 
-		if (size > 4 || r->spare != 0 || r->address > module_size || module_size - r->address < (size_t)size)
+		if (size > 4 || r->kind > AOUT_RELOC_HIGH || (r->kind == AOUT_RELOC_HIGH && bits >= address_bits) ||
+			r->address > module_size || module_size - r->address < (size_t)size)
 			err = AOUT_ERROR_BAD_RELOCATION;
 		else
 			err = relocation_target(ls, m, r, &target);
@@ -865,7 +866,9 @@ static void relocate_segment(link_state_t *ls, size_t m, const char *segment, co
 
 		// Addresses wrap, so only a field narrower than an address can overflow
 		value = sign_extend((uint64_t)value, address_bits);
-		if (bits < address_bits)
+		if (r->kind == AOUT_RELOC_HIGH)
+			value = (int64_t)(((uint64_t)value & (((uint64_t)1 << address_bits) - 1)) >> bits);
+		else if (r->kind == AOUT_RELOC_VALUE && bits < address_bits)
 		{
 			int64_t min = -((int64_t)1 << (bits - 1));
 			int64_t max = ((int64_t)1 << (r->pcrel ? bits - 1 : bits)) - 1;
@@ -1569,60 +1572,43 @@ void aout_dump_data(aout_object_file_t *obj, FILE *f)
 	fputc('\n', f);
 }
 
+static void dump_relocs(const aout_object_file_t *obj, const reloc_array_t *relocs, const char *segment, FILE *f)
+{
+	static const char *kinds[] = { "", "\tlow part", "\thigh part" };
+	size_t i;
+
+	assert(f != NULL);
+	if (!f || relocs->size == 0) return;
+
+	fprintf(f, "%s segment relocations\n", segment);
+	fprintf(f, "-------------------------\n\n");
+
+	for (i = 0; i < relocs->size; i++)
+	{
+		aout_relocation_entry_t re = relocs->data[i];
+
+		fprintf(f, "%04X\tsize: %d (bytes)\t", re.address, 1 << re.length);
+		if (!re.external)
+			fprintf(f, "Segment: %s", re.index <= AOUT_SEG_BSS ? get_segment_name(re.index) : "unknown!");
+		else if (re.index < obj->symbol_table->size)
+			fprintf(f, "External\t%s", obj->symbol_table->data[re.index].name);
+		else
+			fprintf(f, "External\t[index %u]", re.index);
+
+		fprintf(f, "%s%s\n", re.pcrel ? "\tPC relative" : "", re.kind <= AOUT_RELOC_HIGH ? kinds[re.kind] : "\tunknown kind");
+	}
+
+	fputc('\n', f);
+}
+
 void aout_dump_text_relocs(aout_object_file_t *obj, FILE *f)
 {
-	size_t i;
-	
-	assert(f != NULL);
-	if (!f) return;
-	
-	if (obj->text_relocs->size == 0)
-		return;
-	
-	fprintf(f, ".text segment relocations\n");
-	fprintf(f, "-------------------------\n\n");
-	
-	for (i = 0; i < obj->text_relocs->size; i++)
-	{
-		aout_relocation_entry_t re = obj->text_relocs->data[i];
-		if (re.external)
-		{
-			if (re.index < obj->symbol_table->size)
-				fprintf(f, "%04X\tsize: %d (bytes)\tExternal\t%s\n",
-					re.address, 1 << re.length, obj->symbol_table->data[re.index].name);
-			else
-				fprintf(f, "%04X\tsize: %d (bytes)\tExternal\t[index %u]\n",
-					re.address, 1 << re.length, re.index);
-		}
-		else
-			fprintf(f, "%04X\tsize: %d (bytes)\tSegment: %s\n", 
-				re.address, 1 << re.length, get_segment_name(re.index));
-	}
-	
-	fputc('\n', f);
+	dump_relocs(obj, obj->text_relocs, ".text", f);
 }
 
 void aout_dump_data_relocs(aout_object_file_t *obj, FILE *f)
 {
-	size_t i;
-	
-	assert(f != NULL);
-	if (!f) return;
-	
-	if (obj->data_relocs->size == 0)
-		return;
-	
-	fprintf(f, ".data segment relocations\n");
-	fprintf(f, "-------------------------\n\n");
-	
-	for (i = 0; i < obj->data_relocs->size; i++)
-	{
-		aout_relocation_entry_t re = obj->data_relocs->data[i];
-		fprintf(f, "%04X\texternal: %d\tsize: %d (bytes)\n", 
-			re.address, re.external, 1 << re.length);
-	}
-	
-	fputc('\n', f);
+	dump_relocs(obj, obj->data_relocs, ".data", f);
 }
 
 void aout_dump_symbols(aout_object_file_t *obj, FILE *f)

@@ -161,7 +161,8 @@ if (aout_link(image, modules, module_count, &options) == AOUT_OK)
 
 Symbols with `AOUT_SET_EXTERN` are visible to other modules. To add a target,
 add an `AOUT_MACH_xxx` value and a row in the `machines` table in `aout.c`. Only
-whole 8, 16 and 32-bit fields can be relocated so far, so RISC-V instruction
+whole 8, 16 and 32-bit fields can be relocated so far, with either an address or
+its low or high part, so RISC-V instruction
 immediates will need new relocation kinds. See `aout.h` for how relocations and
 addends are defined.
 
