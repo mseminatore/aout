@@ -5,12 +5,14 @@
 
 static const char *g_output  = "a.out";
 static uint32_t    g_base    = 0;
+static const char *g_entry   = NULL;
 
 static void usage(void)
 {
 	puts("\nusage: ld [options] file1.o [file2.o ...]\n");
 	puts("-o outfile\tset output filename (default: a.out)");
-	puts("-b addr\t\tset text segment base address (default: 0)\n");
+	puts("-b addr\t\tset text segment base address (default: 0)");
+	puts("-e symbol\tset entry point (default: that of the first file)\n");
 	exit(0);
 }
 
@@ -38,6 +40,14 @@ static int parse_opts(int argc, char *argv[])
 			}
 			g_base = (uint32_t)strtoul(argv[++i], NULL, 0);
 			break;
+		case 'e':
+			if (i + 1 >= argc)
+			{
+				fputs("error: -e requires a symbol\n", stderr);
+				exit(1);
+			}
+			g_entry = argv[++i];
+			break;
 		default:
 			fprintf(stderr, "Unknown option: %s\n", argv[i]);
 			usage();
@@ -61,97 +71,61 @@ int main(int argc, char *argv[])
 
 	puts("Linking...");
 
-	/* Load the first object file as the base result */
+	size_t count = (size_t)(argc - first_file);
+	aout_object_file_t **modules = calloc(count, sizeof(*modules));
 	aout_object_file_t *result = aout_create();
-	if (!result)
+	aout_link_options_t options = {0};
+	int status = 1;
+	size_t i;
+
+	if (!modules || !result)
 	{
 		fputs("error: out of memory\n", stderr);
-		return 1;
+		goto done;
 	}
 
-	printf("  %s\n", argv[first_file]);
-	if (aout_read_file_named(result, argv[first_file]) != AOUT_OK)
+	for (i = 0; i < count; i++)
 	{
-		fprintf(stderr, "error: cannot read '%s'\n", argv[first_file]);
-		aout_free(result);
-		return 1;
-	}
+		const char *name = argv[first_file + (int)i];
 
-	if (!aout_is_valid(result))
-	{
-		fprintf(stderr, "error: '%s' is not a valid a.out file\n", argv[first_file]);
-		aout_free(result);
-		return 1;
-	}
-
-	/* Concatenate remaining object files left-to-right */
-	int i;
-	for (i = first_file + 1; i < argc; i++)
-	{
-		aout_object_file_t *rhs = aout_create();
-		if (!rhs)
+		modules[i] = aout_create();
+		if (!modules[i])
 		{
 			fputs("error: out of memory\n", stderr);
-			aout_free(result);
-			return 1;
+			goto done;
 		}
 
-		printf("  %s\n", argv[i]);
-		if (aout_read_file_named(rhs, argv[i]) != AOUT_OK)
+		printf("  %s\n", name);
+		if (aout_read_file_named(modules[i], name) != AOUT_OK)
 		{
-			fprintf(stderr, "error: cannot read '%s'\n", argv[i]);
-			aout_free(rhs);
-			aout_free(result);
-			return 1;
+			fprintf(stderr, "error: cannot read '%s'\n", name);
+			goto done;
 		}
-
-		if (!aout_is_valid(rhs))
-		{
-			fprintf(stderr, "error: '%s' is not a valid a.out file\n", argv[i]);
-			aout_free(rhs);
-			aout_free(result);
-			return 1;
-		}
-
-		/* Set rhs bases so concat adjusts symbol values to merged offsets */
-		aout_set_text_base(rhs, aout_get_text_size(result));
-		aout_set_data_base(rhs, aout_get_data_size(result));
-		aout_set_bss_base(rhs,  aout_get_bss_size(result));
-
-		aout_concat(result, rhs);
-		aout_free(rhs);
 	}
 
-	/* Set segment base addresses */
-	uint32_t text_size = aout_get_text_size(result);
-	uint32_t data_size = aout_get_data_size(result);
+	options.text_base = g_base;
+	options.entry = g_entry;
 
-	aout_set_text_base(result, g_base);
-	aout_set_data_base(result, g_base + text_size);
-	aout_set_bss_base(result,  g_base + text_size + data_size);
-	aout_update_bss_symbols(result);
-
-	/* Resolve relocations — all symbols now live in the merged result */
-	int rc = aout_relocate(result, &result, 1);
+	int rc = aout_link(result, modules, count, &options);
 	if (rc != AOUT_OK)
 	{
-		if (rc == AOUT_ERROR_SYMBOL_NOT_FOUND)
-			fputs("error: unresolved external symbol(s)\n", stderr);
-		else
-			fprintf(stderr, "error: relocation failed (%d)\n", rc);
-		aout_free(result);
-		return 1;
+		fprintf(stderr, "error: link failed (%d)\n", rc);
+		goto done;
 	}
 
 	if (aout_write_file_named(result, g_output) != AOUT_OK)
 	{
 		fprintf(stderr, "error: cannot write '%s'\n", g_output);
-		aout_free(result);
-		return 1;
+		goto done;
 	}
 
 	printf("\nLinking complete -> %s\n\n", g_output);
+	status = 0;
 
+done:
+	for (i = 0; modules && i < count; i++)
+		aout_free(modules[i]);
+	free(modules);
 	aout_free(result);
-	return 0;
+	return status;
 }

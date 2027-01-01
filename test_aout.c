@@ -2,6 +2,255 @@
 #include "aout.h"
 #include <string.h>
 
+// === Linker test helpers ===
+
+static aout_object_file_t* make_module(int machine, const uint8_t *text, size_t size)
+{
+	aout_object_file_t *obj = aout_create();
+	size_t i;
+	aout_set_machine(obj, machine);
+	for (i = 0; i < size; i++)
+		aout_add_text(obj, text[i]);
+	return obj;
+}
+
+#define MODULE_6809(...) make_module(AOUT_MACH_6809, (const uint8_t[]){__VA_ARGS__}, sizeof((const uint8_t[]){__VA_ARGS__}))
+
+static uint32_t add_symbol(aout_object_file_t *obj, const char *name, uint32_t type, uint32_t value)
+{
+	aout_symbol_t sym;
+	sym.type = type;
+	sym.value = value;
+	aout_add_symbol(obj, name, &sym);
+	return (uint32_t)aout_index_of_symbol(obj, name);
+}
+
+static aout_relocation_entry_t make_reloc(uint32_t address, uint32_t index, int length, int external, int pcrel)
+{
+	aout_relocation_entry_t r;
+	memset(&r, 0, sizeof(r));
+	r.address = address;
+	r.index = index;
+	r.length = length;
+	r.external = external;
+	r.pcrel = pcrel;
+	return r;
+}
+
+static void text_reloc(aout_object_file_t *obj, uint32_t address, uint32_t index, int length, int external, int pcrel)
+{
+	aout_relocation_entry_t r = make_reloc(address, index, length, external, pcrel);
+	aout_add_text_relocation(obj, &r);
+}
+
+static int text_is(aout_object_file_t *obj, const uint8_t *bytes, size_t size)
+{
+	return aout_get_text_size(obj) == size && memcmp(aout_text_ptr(obj), bytes, size) == 0;
+}
+
+#define TEXT_IS(obj, ...) text_is(obj, (const uint8_t[]){__VA_ARGS__}, sizeof((const uint8_t[]){__VA_ARGS__}))
+
+// Link two modules at text_base, then free them
+static int link2(aout_object_file_t *out, aout_object_file_t *a, aout_object_file_t *b, uint32_t text_base)
+{
+	aout_object_file_t *modules[2];
+	aout_link_options_t opt;
+	int result;
+	memset(&opt, 0, sizeof(opt));
+	opt.text_base = text_base;
+	modules[0] = a;
+	modules[1] = b;
+	result = aout_link(out, modules, 2, &opt);
+	aout_free(a);
+	aout_free(b);
+	return result;
+}
+
+#define GLOBAL_TEXT (AOUT_SET_TEXT | AOUT_SET_EXTERN)
+#define IMPORT (AOUT_SET_UNDEFINED | AOUT_SET_EXTERN)
+
+static void test_linking(void)
+{
+	aout_object_file_t *out = aout_create();
+	aout_object_file_t *a, *b, *modules[2];
+	aout_link_options_t opt;
+	aout_relocation_entry_t r;
+	aout_symbol_t sym;
+	int i;
+
+	SUITE("Linking");
+
+	COMMENT("Absolute and PC-relative references in both directions...");
+	a = MODULE_6809(0xBD, 0x00, 0x00, 0x17, 0xFF, 0xFE, 0x39);	// JSR FB, LBSR FB, FA: RTS
+	text_reloc(a, 1, add_symbol(a, "FB", IMPORT, 0), 1, 1, 0);
+	text_reloc(a, 4, 0, 1, 1, 1);
+	add_symbol(a, "FA", GLOBAL_TEXT, 6);
+	b = MODULE_6809(0x12, 0x7E, 0x00, 0x00, 0x20, 0xFF);		// NOP, FB: JMP FA, BRA FA
+	text_reloc(b, 2, add_symbol(b, "FA", IMPORT, 0), 1, 1, 0);
+	text_reloc(b, 5, 0, 0, 1, 1);
+	add_symbol(b, "FB", GLOBAL_TEXT, 1);
+	TEST(link2(out, a, b, 0x1000) == AOUT_OK);
+	TEST(TEXT_IS(out, 0xBD, 0x10, 0x08, 0x17, 0x00, 0x02, 0x39, 0x12, 0x7E, 0x10, 0x06, 0x20, 0xF9));
+	TEST(aout_get_entry_point(out) == 0x1000);
+	TEST(aout_find_symbol(out, "FB", &sym) && sym.value == 8 && !(sym.type & AOUT_SET_UNDEFINED));
+
+	COMMENT("Local references and addends in the second module...");
+	a = MODULE_6809(0x39);
+	b = MODULE_6809(0x8E, 0x00, 0x03, 0x39, 0x8E, 0xFF, 0xFF);	// LDX #L, L: RTS, LDX #G - 1
+	text_reloc(b, 1, AOUT_SEG_TEXT, 1, 0, 0);
+	text_reloc(b, 5, add_symbol(b, "G", GLOBAL_TEXT, 3), 1, 1, 0);
+	add_symbol(a, "LOCAL", AOUT_SET_TEXT, 0);
+	add_symbol(b, "LOCAL", AOUT_SET_TEXT, 3);
+	TEST(link2(out, a, b, 0x2000) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x39, 0x8E, 0x20, 0x04, 0x39, 0x8E, 0x20, 0x03));
+
+	COMMENT("Data and bss segments, absolute symbols, 8-bit fields...");
+	a = MODULE_6809(0x8E, 0x00, 0x00, 0x8E, 0x00, 0x01, 0x86, 0x01, 0x99);	// LDX #D, LDX #bss+1, LDA #K+1
+	aout_add_data(a, 0xAA);
+	aout_alloc_bss(a, 2);
+	text_reloc(a, 1, add_symbol(a, "D", IMPORT, 0), 1, 1, 0);
+	text_reloc(a, 4, AOUT_SEG_BSS, 1, 0, 0);
+	text_reloc(a, 7, add_symbol(a, "K", IMPORT, 0), 0, 1, 0);
+	b = MODULE_6809(0x39);
+	aout_add_data(b, 0x00);
+	aout_add_data(b, 0x01);
+	aout_alloc_bss(b, 4);
+	add_symbol(b, "D", AOUT_SET_DATA | AOUT_SET_EXTERN, 0);
+	add_symbol(b, "K", AOUT_SET_ABS | AOUT_SET_EXTERN, 0x41);
+	r = make_reloc(0, AOUT_SEG_DATA, 1, 0, 0);				// FDB data+1
+	aout_add_data_relocation(b, &r);
+	modules[0] = a;
+	modules[1] = b;
+	memset(&opt, 0, sizeof(opt));
+	opt.text_base = 0x1000;
+	opt.has_bss_base = 1;
+	opt.bss_base = 0x4000;
+	opt.entry = "D";
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x8E, 0x10, 0x0B, 0x8E, 0x40, 0x01, 0x86, 0x42, 0x99, 0x39));
+	TEST(aout_get_data_base(out) == 0x100A);
+	TEST(aout_get_data_size(out) == 3);
+	TEST(aout_data_ptr(out)[1] == 0x10 && aout_data_ptr(out)[2] == 0x0C);
+	TEST(aout_get_bss_size(out) == 6);
+	TEST(aout_get_entry_point(out) == 0x100B);
+	opt.entry = "NOWHERE";
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_ERROR_SYMBOL_NOT_FOUND);
+	TEST(aout_get_text_size(out) == 0);  // Cleared on error
+	opt.entry = NULL;
+	opt.bss_base = 0x1009;
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_ERROR_LAYOUT);
+	opt.has_bss_base = 0;
+	opt.text_base = 0xFFF8;
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_ERROR_LAYOUT);
+	aout_free(a);
+	aout_free(b);
+
+	COMMENT("Little-endian targets...");
+	a = make_module(AOUT_MACH_Z80, (const uint8_t[]){0xCD, 0x00, 0x00, 0x18, 0xFF}, 5);	// CALL F, JR F
+	text_reloc(a, 1, add_symbol(a, "F", IMPORT, 0), 1, 1, 0);
+	text_reloc(a, 4, 0, 0, 1, 1);
+	b = make_module(AOUT_MACH_Z80, (const uint8_t[]){0x00, 0xC9}, 2);
+	add_symbol(b, "F", GLOBAL_TEXT, 1);
+	TEST(link2(out, a, b, 0x8000) == AOUT_OK);
+	TEST(TEXT_IS(out, 0xCD, 0x06, 0x80, 0x18, 0x01, 0x00, 0xC9));
+
+	a = make_module(AOUT_MACH_RISCV32, (const uint8_t[]){0x04, 0x00, 0x00, 0x00}, 4);	// .word F + 4
+	text_reloc(a, 0, add_symbol(a, "F", IMPORT, 0), 2, 1, 0);
+	b = make_module(AOUT_MACH_RISCV32, (const uint8_t[]){0x13, 0x00, 0x00, 0x00}, 4);
+	add_symbol(b, "F", GLOBAL_TEXT, 0);
+	TEST(link2(out, a, b, 0x80000000u) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x08, 0x00, 0x00, 0x80, 0x13, 0x00, 0x00, 0x00));
+	TEST(aout_get_entry_point(out) == 0x80000000u);
+
+	SUITE("Link Errors");
+
+	a = MODULE_6809(0x39);
+	b = MODULE_6809(0x39);
+	add_symbol(a, "F", GLOBAL_TEXT, 0);
+	add_symbol(b, "F", GLOBAL_TEXT, 0);
+	TEST(link2(out, a, b, 0) == AOUT_ERROR_SYMBOL_MULTIPLY_DEFINED);
+
+	a = MODULE_6809(0xBD, 0x00, 0x00);
+	text_reloc(a, 1, add_symbol(a, "F", IMPORT, 0), 1, 1, 0);
+	b = MODULE_6809(0x39);
+	add_symbol(b, "F", AOUT_SET_TEXT, 0);  // Not global
+	TEST(link2(out, a, b, 0) == AOUT_ERROR_SYMBOL_NOT_FOUND);
+
+	TEST(link2(out, MODULE_6809(0x39), make_module(AOUT_MACH_Z80, (const uint8_t[]){0xC9}, 1), 0) == AOUT_ERROR_MACHINE);
+	TEST(link2(out, make_module(AOUT_MACH_NONE, (const uint8_t[]){0x39}, 1), MODULE_6809(0x39), 0) == AOUT_ERROR_MACHINE);
+
+	COMMENT("Short branch range limits...");
+	for (i = 127; i <= 128; i++)
+	{
+		a = MODULE_6809(0x20, 0xFF);  // BRA F
+		text_reloc(a, 1, add_symbol(a, "F", IMPORT, 0), 0, 1, 1);
+		b = MODULE_6809(0x39);
+		add_symbol(b, "F", GLOBAL_TEXT, i);
+		TEST(link2(out, a, b, 0x1000) == (i == 127 ? AOUT_OK : AOUT_ERROR_OVERFLOW));
+	}
+
+	COMMENT("Malformed relocations...");
+	for (i = 0; i < 5; i++)
+	{
+		a = MODULE_6809(0x00, 0x00);
+		r = make_reloc(0, AOUT_SEG_TEXT, 1, 0, 0);
+		if (i == 0) r.address = 1;				// runs past the module
+		if (i == 1) r.index = 3;				// no such segment
+		if (i == 2) { r.external = 1; r.index = 7; }	// no such symbol
+		if (i == 3) r.length = 3;				// unsupported size
+		if (i == 4) r.spare = 1;				// unsupported kind
+		aout_add_text_relocation(a, &r);
+		TEST(link2(out, a, MODULE_6809(0x39), 0) == AOUT_ERROR_BAD_RELOCATION);
+	}
+
+	aout_free(out);
+}
+
+// Every truncation of an object file must be rejected or read safely
+static void test_damaged_files(void)
+{
+	aout_object_file_t *obj = MODULE_6809(0xBD, 0x00, 0x00);
+	uint8_t image[256];
+	size_t size, n;
+	int accepted = 0;
+	FILE *f;
+
+	SUITE("Damaged Files");
+
+	text_reloc(obj, 1, add_symbol(obj, "F", IMPORT, 0), 1, 1, 0);
+	TEST(aout_write_file_named(obj, "test_output.o") == AOUT_OK);
+	f = fopen("test_output.o", "rb");
+	size = fread(image, 1, sizeof(image), f);
+	fclose(f);
+
+	TEST(aout_read_file_named(obj, "test_output.o") == AOUT_OK);
+	TEST(aout_get_machine(obj) == AOUT_MACH_6809);
+
+	for (n = 0; n < size; n++)
+	{
+		f = fopen("test_output.o", "wb");
+		fwrite(image, 1, n, f);
+		fclose(f);
+		if (aout_read_file_named(obj, "test_output.o") == AOUT_OK) accepted++;
+	}
+	TEST(accepted == 0);
+
+	COMMENT("Bad magic, negative size, bad name offset...");
+	for (n = 0; n < 3; n++)
+	{
+		static const size_t offsets[] = { 0, 7, 32 + 3 + 8 + 1 };
+		uint8_t saved = image[offsets[n]];
+		image[offsets[n]] = 0xFF;
+		f = fopen("test_output.o", "wb");
+		fwrite(image, 1, size, f);
+		fclose(f);
+		image[offsets[n]] = saved;
+		TEST(aout_read_file_named(obj, "test_output.o") == AOUT_ERROR_FORMAT);
+	}
+
+	aout_free(obj);
+}
+
 void test_main(int argc, char *argv[])
 {
 	(void)argc;  // Unused
@@ -171,53 +420,14 @@ void test_main(int argc, char *argv[])
 	TEST(aout_get_data_size(obj2) == 0);
 	TEST(aout_get_bss_size(obj2) == 0);
 	
-	// === Concatenation Tests ===
-	SUITE("Concatenation");
-	
-	COMMENT("Creating two object files...");
-	aout_object_file_t *lhs = aout_create();
-	aout_object_file_t *rhs = aout_create();
-	
-	// LHS: text segment with undefined symbol
-	aout_add_text(lhs, 0x4C);  // JMP
-	aout_add_text(lhs, 0x00);
-	aout_add_text(lhs, 0x00);
-	
-	aout_symbol_t undefined_sym;
-	undefined_sym.type = AOUT_SET_UNDEFINED | AOUT_SET_EXTERN;
-	undefined_sym.value = 0;
-	aout_add_symbol(lhs, "external_func", &undefined_sym);
-	
-	// RHS: defines the symbol
-	aout_add_text(rhs, 0x60);  // RTS
-	
-	aout_symbol_t defined_sym;
-	defined_sym.type = AOUT_SET_TEXT | AOUT_SET_EXTERN;
-	defined_sym.value = 0;
-	aout_add_symbol(rhs, "external_func", &defined_sym);
-	
-	aout_set_text_base(rhs, aout_get_text_size(lhs));
-	
-	COMMENT("Concatenating objects...");
-	size_t orig_lhs_size = aout_get_text_size(lhs);
-	size_t orig_rhs_size = aout_get_text_size(rhs);
-	
-	aout_concat(lhs, rhs);
-	
-	TEST(aout_get_text_size(lhs) == orig_lhs_size + orig_rhs_size);
-	
-	COMMENT("Verifying symbol resolution...");
-	result = aout_find_symbol(lhs, "external_func", &found_sym);
-	TEST(result == 1);
-	TEST(!(found_sym.type & AOUT_SET_UNDEFINED));  // Now defined
+	test_linking();
+	test_damaged_files();
 	
 	// === Cleanup ===
 	SUITE("Cleanup");
 	
 	aout_free(obj);
 	aout_free(obj2);
-	aout_free(lhs);
-	aout_free(rhs);
 	
 	TEST(1);  // Cleanup successful
 	

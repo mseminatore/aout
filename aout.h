@@ -30,6 +30,23 @@ extern "C" {
 #define AOUT_ERROR_MEMORY -3
 #define AOUT_ERROR_SYMBOL_NOT_FOUND -4
 #define AOUT_ERROR_SYMBOL_MULTIPLY_DEFINED -5
+#define AOUT_ERROR_FORMAT -6		// malformed or truncated object file
+#define AOUT_ERROR_MACHINE -7		// unknown or mismatched target machine
+#define AOUT_ERROR_BAD_RELOCATION -8	// malformed or unsupported relocation
+#define AOUT_ERROR_OVERFLOW -9		// relocated value does not fit its field
+#define AOUT_ERROR_LAYOUT -10		// segments overlap or exceed the address space
+
+// The low 16 bits of a_magic hold the magic number, the high 16 the machine
+#define AOUT_MAGIC 263
+
+// Target machines. Stored in object files, so never renumber these.
+enum
+{
+	AOUT_MACH_NONE = 0,		// unspecified, cannot be linked
+	AOUT_MACH_6809 = 1,		// big-endian, 16-bit addresses
+	AOUT_MACH_Z80 = 2,		// little-endian, 16-bit addresses
+	AOUT_MACH_RISCV32 = 3	// little-endian, 32-bit addresses
+};
 
 // Invalid symbol index
 #define AOUT_INVALID_INDEX ((size_t)-1)
@@ -70,6 +87,14 @@ enum
 };
 
 // Define the RelocationEntry type
+//
+// The field being relocated holds a signed addend A, in target byte order:
+//   absolute:	field = S + A
+//   pcrel:		field = S + A - P
+// S is the address of the symbol if external, or else the start of this
+// module's part of the segment given by index. P is the address of the field
+// itself, so a CPU that branches relative to the end of the instruction needs
+// an addend of minus the field size (when the field is last).
 typedef struct aout_relocation_entry_t
 {
 	uint32_t	address;		// offset within the segment (data or text) of the relocation item
@@ -77,7 +102,7 @@ typedef struct aout_relocation_entry_t
 				pcrel : 1,		// is the address relative to PC
 				length : 2,		// byte size of the entry 0,1,2,3 = 1,2,4,8
 				external : 1,	// is the symbol external to this segment
-				spare : 4;		// unused
+				spare : 4;		// must be 0, reserved for target-specific relocation kinds
 } aout_relocation_entry_t;
 
 // Validate the size of the relocation entry struct
@@ -179,6 +204,10 @@ void aout_clear(aout_object_file_t *obj);
 // Validation
 int aout_is_valid(const aout_object_file_t *obj);
 
+// Target machine, one of AOUT_MACH_xxx
+void aout_set_machine(aout_object_file_t *obj, int machine);
+int aout_get_machine(const aout_object_file_t *obj);
+
 // File I/O
 int aout_write_file(aout_object_file_t *obj, FILE *fptr);
 int aout_write_file_named(aout_object_file_t *obj, const char *name);
@@ -211,7 +240,7 @@ uint32_t aout_get_bss_base(const aout_object_file_t *obj);
 uint8_t* aout_text_ptr(aout_object_file_t *obj);
 uint8_t* aout_data_ptr(aout_object_file_t *obj);
 
-void aout_set_entry_point(aout_object_file_t *obj, uint16_t val);
+void aout_set_entry_point(aout_object_file_t *obj, uint32_t val);
 
 // Symbols
 void aout_add_symbol(aout_object_file_t *obj, const char *name, aout_symbol_t *sym);
@@ -219,18 +248,37 @@ uint32_t aout_add_string(aout_object_file_t *obj, const char *name);
 size_t aout_index_of_symbol(aout_object_file_t *obj, const char *name);
 aout_symbol_t aout_symbol_at(aout_object_file_t *obj, size_t index);
 int aout_find_symbol(aout_object_file_t *obj, const char *name, aout_symbol_t *sym);
-int aout_find_code_symbol_by_addr(aout_object_file_t *obj, uint16_t addr, char **name);
-int aout_find_data_symbol_by_addr(aout_object_file_t *obj, uint16_t addr, char **name);
-int aout_find_nearest_code_symbol_to_addr(aout_object_file_t *obj, uint16_t addr, char **name, uint16_t *sym_addr);
+int aout_find_code_symbol_by_addr(aout_object_file_t *obj, uint32_t addr, char **name);
+int aout_find_data_symbol_by_addr(aout_object_file_t *obj, uint32_t addr, char **name);
+int aout_find_nearest_code_symbol_to_addr(aout_object_file_t *obj, uint32_t addr, char **name, uint32_t *sym_addr);
 
 // Relocations
 void aout_add_text_relocation(aout_object_file_t *obj, aout_relocation_entry_t *r);
 void aout_add_data_relocation(aout_object_file_t *obj, aout_relocation_entry_t *r);
-int aout_relocate(aout_object_file_t *obj, aout_object_file_t **modules, size_t module_count);
-void aout_concat(aout_object_file_t *lhs, aout_object_file_t *rhs);
 
 uint32_t aout_get_text_reloc_size(const aout_object_file_t *obj);
 uint32_t aout_get_data_reloc_size(const aout_object_file_t *obj);
+
+// === Linking ===
+
+typedef struct aout_link_options_t
+{
+	uint32_t text_base;		// address of the text segment
+	uint32_t data_base;		// used if has_data_base, else data follows text
+	uint32_t bss_base;		// used if has_bss_base, else bss follows data
+	int has_data_base;
+	int has_bss_base;
+	const char *entry;		// entry symbol, or NULL for the first module's entry point
+} aout_link_options_t;
+
+// Link modules, in order, into out as a fully relocated image. The modules are
+// not changed and out must not be one of them. All symbol and relocation errors
+// are reported to stderr; the first error code is returned and out is cleared.
+//
+// On success out has its segment bases set, an absolute entry point, and the
+// global symbols, with values relative to the segment bases. options may be NULL.
+int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t module_count,
+	const aout_link_options_t *options);
 
 // Debug output
 void aout_dump_header(aout_object_file_t *obj, FILE *f);

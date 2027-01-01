@@ -10,8 +10,8 @@ with a suite of command-line binary utility tools.
 - Read and write a.out format object files
 - Manipulate text, data, and BSS segments
 - Symbol table management with fast O(1) hash-based lookup
-- Relocation entry handling (absolute and PC-relative, 1/2/4/8-byte patches)
-- Object file concatenation and linking
+- Relocation entry handling (absolute and PC-relative, 1/2/4-byte fields)
+- Linking for 6809, Z80 and 32-bit RISC-V targets, extensible to others
 - Archive (`.a`) file creation, listing, extraction, and member deletion
 - Debug output and hex dumps
 - CLI tools: `dump`, `strip`, `ld`, `ar`
@@ -69,10 +69,11 @@ Usage: ld [options] file1.o [file2.o ...]
 
   -o outfile    output filename (default: a.out)
   -b addr       base address for text segment (default: 0)
+  -e symbol     entry point (default: that of the first file)
 ```
 
-Links object files left-to-right using `aout_concat` and `aout_relocate`. Handles
-absolute and PC-relative relocations for any patch size encoded in the relocation entry.
+Links object files left-to-right using `aout_link`. Data follows text and bss follows
+data. All files must be for the same target machine, which sets the byte order.
 
 ### `ar` — create and manage static libraries
 
@@ -127,12 +128,40 @@ int main(void)
 }
 ```
 
+### Linking
+
+Each object file records its target machine, which determines byte order and
+address size. Set it when creating the file:
+
+```c
+aout_set_machine(obj, AOUT_MACH_6809);
+```
+
+`aout_link()` combines modules into a fully relocated image:
+
+```c
+aout_link_options_t options = {0};
+options.text_base = 0x1000;     // data follows text, bss follows data
+options.entry = "main";
+
+if (aout_link(image, modules, module_count, &options) == AOUT_OK)
+{
+    // use aout_text_ptr(), aout_get_text_base(), aout_get_entry_point() etc.
+}
+```
+
+Symbols with `AOUT_SET_EXTERN` are visible to other modules. To add a target,
+add an `AOUT_MACH_xxx` value and a row in the `machines` table in `aout.c`. Only
+whole 8, 16 and 32-bit fields can be relocated so far, so RISC-V instruction
+immediates will need new relocation kinds. See `aout.h` for how relocations and
+addends are defined.
+
 See `aout.h` for the full API and `test_aout.c` for comprehensive usage examples.
 
 ## Project Structure
 
 - `aout.h`, `aout.c` — C library implementation
-- `test_aout.c` — test suite (53 tests)
+- `test_aout.c` — test suite
 - `dump/` — `dump` CLI tool
 - `strip/` — `strip` CLI tool
 - `ld/` — `ld` linker CLI tool
