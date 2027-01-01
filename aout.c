@@ -217,7 +217,7 @@ static int addr_name_array_find(addr_name_array_t *arr, uint32_t address, char *
 }
 
 static int addr_name_array_find_nearest(addr_name_array_t *arr, uint32_t address, 
-	char **name, uint16_t *sym_addr)
+	char **name, uint32_t *sym_addr)
 {
 	size_t i;
 	if (arr->size == 0) return 0;
@@ -231,19 +231,19 @@ static int addr_name_array_find_nearest(addr_name_array_t *arr, uint32_t address
 			if (arr->data[i].address == address || i == 0)
 			{
 				*name = arr->data[i].name;
-				*sym_addr = (uint16_t)arr->data[i].address;
+				*sym_addr = (uint32_t)arr->data[i].address;
 				return 1;
 			}
 			// Otherwise use previous entry
 			*name = arr->data[i-1].name;
-			*sym_addr = (uint16_t)arr->data[i-1].address;
+			*sym_addr = (uint32_t)arr->data[i-1].address;
 			return 1;
 		}
 	}
 	
 	// All entries are < address, use last one
 	*name = arr->data[arr->size-1].name;
-	*sym_addr = (uint16_t)arr->data[arr->size-1].address;
+	*sym_addr = (uint32_t)arr->data[arr->size-1].address;
 	return 1;
 }
 
@@ -267,7 +267,7 @@ aout_object_file_t* aout_create(void)
 	if (!obj) return NULL;
 	
 	memset(&obj->header, 0, sizeof(obj->header));
-	obj->header.a_magic = 263; // NMAGIC
+	obj->header.a_magic = AOUT_MAGIC;
 	
 	obj->filename = NULL;
 	
@@ -319,7 +319,7 @@ void aout_clear(aout_object_file_t *obj)
 	if (!obj) return;
 	
 	memset(&obj->header, 0, sizeof(obj->header));
-	obj->header.a_magic = 263;
+	obj->header.a_magic = AOUT_MAGIC;
 	
 	byte_array_clear(obj->text_segment);
 	byte_array_clear(obj->data_segment);
@@ -345,7 +345,17 @@ void aout_clear(aout_object_file_t *obj)
 
 int aout_is_valid(const aout_object_file_t *obj)
 {
-	return obj && obj->header.a_magic == 263 && obj->text_segment->size > 0;
+	return obj && (obj->header.a_magic & 0xFFFF) == AOUT_MAGIC && obj->text_segment->size > 0;
+}
+
+void aout_set_machine(aout_object_file_t *obj, int machine)
+{
+	obj->header.a_magic = AOUT_MAGIC | (machine << 16);
+}
+
+int aout_get_machine(const aout_object_file_t *obj)
+{
+	return (obj->header.a_magic >> 16) & 0xFFFF;
 }
 
 // === Segment operations ===
@@ -431,7 +441,7 @@ uint8_t* aout_data_ptr(aout_object_file_t *obj)
 	return obj->data_segment->data;
 }
 
-void aout_set_entry_point(aout_object_file_t *obj, uint16_t val)
+void aout_set_entry_point(aout_object_file_t *obj, uint32_t val)
 {
 	obj->header.a_entry = val;
 }
@@ -512,13 +522,13 @@ int aout_find_symbol(aout_object_file_t *obj, const char *name, aout_symbol_t *s
 	return 0;
 }
 
-int aout_find_code_symbol_by_addr(aout_object_file_t *obj, uint16_t addr, char **name)
+int aout_find_code_symbol_by_addr(aout_object_file_t *obj, uint32_t addr, char **name)
 {
 	*name = "<none>";
 	return addr_name_array_find(obj->code_symbol_rlookup, addr, name);
 }
 
-int aout_find_data_symbol_by_addr(aout_object_file_t *obj, uint16_t addr, char **name)
+int aout_find_data_symbol_by_addr(aout_object_file_t *obj, uint32_t addr, char **name)
 {
 	*name = "<none>";
 	
@@ -531,8 +541,8 @@ int aout_find_data_symbol_by_addr(aout_object_file_t *obj, uint16_t addr, char *
 	return 0;
 }
 
-int aout_find_nearest_code_symbol_to_addr(aout_object_file_t *obj, uint16_t addr, 
-	char **name, uint16_t *sym_addr)
+int aout_find_nearest_code_symbol_to_addr(aout_object_file_t *obj, uint32_t addr, 
+	char **name, uint32_t *sym_addr)
 {
 	return addr_name_array_find_nearest(obj->code_symbol_rlookup, addr, name, sym_addr);
 }
@@ -581,212 +591,372 @@ void aout_strip_relocations(aout_object_file_t *obj)
 	reloc_array_clear(obj->data_relocs);
 }
 
-// === Concatenation ===
+// === Linking ===
 
-void aout_concat(aout_object_file_t *lhs, aout_object_file_t *rhs)
+typedef struct machine_info_t
+{
+	int machine;
+	int big_endian;
+	int address_bits;
+} machine_info_t;
+
+static const machine_info_t machines[] =
+{
+	{ AOUT_MACH_6809,		1, 16 },
+	{ AOUT_MACH_Z80,		0, 16 },
+	{ AOUT_MACH_RISCV32,	0, 32 },
+};
+
+static const machine_info_t* find_machine(int machine)
 {
 	size_t i;
-	
-	// Combine headers
-	lhs->header.a_bss += rhs->header.a_bss;
-	lhs->header.a_data += rhs->header.a_data;
-	lhs->header.a_text += rhs->header.a_text;
-	lhs->header.a_drsize += rhs->header.a_drsize;
-	lhs->header.a_trsize += rhs->header.a_trsize;
-	
-	// Merge text and data segments
-	byte_array_insert_range(lhs->text_segment, rhs->text_segment->data, rhs->text_segment->size);
-	byte_array_insert_range(lhs->data_segment, rhs->data_segment->data, rhs->data_segment->size);
-	
-	// Merge symbols
-	for (i = 0; i < rhs->symbol_table->size; i++)
+	for (i = 0; i < sizeof(machines) / sizeof(machines[0]); i++)
 	{
-		aout_symbol_t se;
-		size_t index;
-		const char *name = rhs->symbol_table->data[i].name;
-		
-		if (aout_find_symbol(lhs, name, &se) && (se.type & AOUT_SET_UNDEFINED))
-		{
-			// Symbol exists in lhs as undefined - update it
-			index = aout_index_of_symbol(lhs, name);
-			assert(index != AOUT_INVALID_INDEX);
-			
-			lhs->symbol_table->data[index].symbol.type = rhs->symbol_table->data[i].symbol.type;
-			
-			if (lhs->symbol_table->data[index].symbol.type & AOUT_SET_TEXT)
-				lhs->symbol_table->data[index].symbol.value = rhs->symbol_table->data[i].symbol.value + aout_get_text_base(rhs);
-			else if (lhs->symbol_table->data[index].symbol.type & AOUT_SET_DATA)
-				lhs->symbol_table->data[index].symbol.value = rhs->symbol_table->data[i].symbol.value + aout_get_data_base(rhs);
-			else if (lhs->symbol_table->data[index].symbol.type & AOUT_SET_BSS)
-				lhs->symbol_table->data[index].symbol.value = rhs->symbol_table->data[i].symbol.value + aout_get_bss_base(rhs);
-		}
-		else if (!(rhs->symbol_table->data[i].symbol.type & AOUT_SET_UNDEFINED))
-		{
-			// Symbol doesn't exist in lhs and is defined in rhs - add it
-			aout_symbol_t sym = rhs->symbol_table->data[i].symbol;
-			
-			if (sym.type & AOUT_SET_TEXT)
-				sym.value = rhs->symbol_table->data[i].symbol.value + aout_get_text_base(rhs);
-			else if (sym.type & AOUT_SET_DATA)
-				sym.value = rhs->symbol_table->data[i].symbol.value + aout_get_data_base(rhs);
-			else if (sym.type & AOUT_SET_BSS)
-				sym.value = rhs->symbol_table->data[i].symbol.value + aout_get_bss_base(rhs);
-			else
-				assert(0);
-			
-			aout_add_symbol(lhs, name, &sym);
-		}
+		if (machines[i].machine == machine)
+			return &machines[i];
 	}
-	
-	// Fixup relocations in lhs
-	for (i = 0; i < lhs->text_relocs->size; i++)
+	return NULL;
+}
+
+// Where a module's segments start within the output segments
+typedef struct module_layout_t
+{
+	uint32_t text;
+	uint32_t data;
+	uint32_t bss;
+} module_layout_t;
+
+typedef struct link_state_t
+{
+	aout_object_file_t *out;
+	aout_object_file_t **modules;
+	module_layout_t *layout;
+	const machine_info_t *machine;
+	int result;		// first error, or AOUT_OK
+} link_state_t;
+
+static const char* module_name(const link_state_t *ls, size_t m)
+{
+	return ls->modules[m]->filename ? ls->modules[m]->filename : "<unnamed>";
+}
+
+static void link_error(link_state_t *ls, int code)
+{
+	if (ls->result == AOUT_OK)
+		ls->result = code;
+}
+
+// Sign extend the low bits of v
+static int64_t sign_extend(uint64_t v, int bits)
+{
+	uint64_t sign = (uint64_t)1 << (bits - 1);
+	v &= (sign << 1) - 1;
+	return (int64_t)(v ^ sign) - (int64_t)sign;
+}
+
+static uint32_t read_field(const uint8_t *p, int size, int big_endian)
+{
+	uint32_t v = 0;
+	int i;
+	for (i = 0; i < size; i++)
+		v = (v << 8) | p[big_endian ? i : size - 1 - i];
+	return v;
+}
+
+static void write_field(uint8_t *p, int size, int big_endian, uint32_t v)
+{
+	int i;
+	for (i = 0; i < size; i++)
 	{
-		if (lhs->text_relocs->data[i].external)
-		{
-			aout_symbol_t *sym = &lhs->symbol_table->data[lhs->text_relocs->data[i].index].symbol;
-			
-			if (!(sym->type & AOUT_SET_EXTERN))
-			{
-				lhs->text_relocs->data[i].address = sym->value;
-				lhs->text_relocs->data[i].external = 0;
-				
-				if (sym->type & AOUT_SET_TEXT)
-					lhs->text_relocs->data[i].index = AOUT_SEG_TEXT;
-				else if (sym->type & AOUT_SET_DATA)
-					lhs->text_relocs->data[i].index = AOUT_SEG_DATA;
-				else if (sym->type & AOUT_SET_BSS)
-					lhs->text_relocs->data[i].index = AOUT_SEG_BSS;
-				else
-					assert(0);
-			}
-		}
-	}
-	
-	// Merge relocations from rhs
-	for (i = 0; i < rhs->text_relocs->size; i++)
-	{
-		if (rhs->text_relocs->data[i].external)
-			continue;
-		
-		aout_relocation_entry_t re = rhs->text_relocs->data[i];
-		
-		if (re.index == AOUT_SEG_TEXT)
-			re.address += aout_get_text_base(rhs);
-		else if (re.index == AOUT_SEG_DATA)
-			re.address += aout_get_data_base(rhs);
-		else if (re.index == AOUT_SEG_BSS)
-			re.address += aout_get_bss_base(rhs);
-		else
-			assert(0);
-		
-		reloc_array_push(lhs->text_relocs, &re);
+		p[big_endian ? size - 1 - i : i] = (uint8_t)v;
+		v >>= 8;
 	}
 }
 
-// === Relocation ===
-
-/* Read up to 4 bytes little-endian from buf */
-static uint32_t read_le(const uint8_t *buf, int bytes)
+// Address of an output symbol, whose value is relative to its segment
+static uint32_t output_address(const aout_object_file_t *out, const aout_symbol_t *sym)
 {
-	uint32_t val = 0;
-	int b;
-	for (b = 0; b < bytes; b++)
-		val |= ((uint32_t)buf[b]) << (8 * b);
-	return val;
+	if (sym->type & AOUT_SET_TEXT) return out->text_base + sym->value;
+	if (sym->type & AOUT_SET_DATA) return out->data_base + sym->value;
+	if (sym->type & AOUT_SET_BSS) return out->bss_base + sym->value;
+	return sym->value;
 }
 
-/* Write up to 4 bytes little-endian to buf */
-static void write_le(uint8_t *buf, uint32_t val, int bytes)
+// Convert a module's defined symbol to an output symbol
+static aout_symbol_t to_output_symbol(const link_state_t *ls, size_t m, aout_symbol_t sym)
 {
-	int b;
-	for (b = 0; b < bytes; b++)
-		buf[b] = (val >> (8 * b)) & 0xFF;
+	if (sym.type & AOUT_SET_TEXT) sym.value += ls->layout[m].text;
+	else if (sym.type & AOUT_SET_DATA) sym.value += ls->layout[m].data;
+	else if (sym.type & AOUT_SET_BSS) sym.value += ls->layout[m].bss;
+	return sym;
 }
 
-int aout_relocate(aout_object_file_t *obj, aout_object_file_t **modules, size_t module_count)
+// Merge segment contents, recording where each module's parts go
+static int merge_segments(link_state_t *ls, size_t module_count)
 {
-	size_t i, j;
-	
-	// Process text segment relocations
-	for (i = 0; i < obj->text_relocs->size; i++)
+	aout_object_file_t *out = ls->out;
+	size_t m;
+
+	for (m = 0; m < module_count; m++)
 	{
-		aout_relocation_entry_t re = obj->text_relocs->data[i];
-		int patch_size = 1 << re.length;  /* 1, 2, 4, or 8 bytes */
-		int symbol_found = 0;
-		
-		if (re.external)
-		{
-			const char *name = obj->symbol_table->data[re.index].name;
-			
-			// Find external symbol in modules and patch
-			for (j = 0; j < module_count; j++)
-			{
-				aout_symbol_t extern_sym;
-				if (aout_find_symbol(modules[j], name, &extern_sym))
-				{
-					if (!(extern_sym.type & AOUT_SET_UNDEFINED))
-					{
-						uint32_t addr;
-						uint32_t patch_val;
-						
-						if (extern_sym.type & AOUT_SET_TEXT)
-							addr = aout_get_text_base(modules[j]) + extern_sym.value;
-						else if (extern_sym.type & AOUT_SET_DATA)
-							addr = aout_get_data_base(modules[j]) + extern_sym.value;
-						else if (extern_sym.type & AOUT_SET_BSS)
-							addr = aout_get_bss_base(modules[j]) + extern_sym.value;
-						else
-							assert(0);
-						
-						if (re.pcrel)
-							patch_val = addr - (obj->text_base + re.address + (uint32_t)patch_size);
-						else
-							patch_val = addr;
-						
-						write_le(obj->text_segment->data + re.address, patch_val, patch_size);
-						symbol_found++;
-					}
-				}
-			}
-			
-			if (symbol_found == 0)
-			{
-				fprintf(stderr, "Error: Symbol '%s' not found!\n", name);
-				return AOUT_ERROR_SYMBOL_NOT_FOUND;
-			}
-			else if (symbol_found > 1)
-			{
-				fprintf(stderr, "Error: Symbol '%s' multiply defined!\n", name);
-				return AOUT_ERROR_SYMBOL_MULTIPLY_DEFINED;
-			}
-		}
-		else
-		{
-			// Internal relocation: read stored segment-relative value, add base
-			uint8_t *patch_ptr = obj->text_segment->data + re.address;
-			uint32_t stored = read_le(patch_ptr, patch_size);
-			uint32_t base = 0;
-			uint32_t patch_val;
-			
-			if (re.index == AOUT_SEG_TEXT)
-				base = obj->text_base;
-			else if (re.index == AOUT_SEG_DATA)
-				base = obj->data_base;
-			else if (re.index == AOUT_SEG_BSS)
-				base = obj->bss_base;
-			
-			uint32_t abs_addr = base + stored;
-			
-			if (re.pcrel)
-				patch_val = abs_addr - (obj->text_base + re.address + (uint32_t)patch_size);
-			else
-				patch_val = abs_addr;
-			
-			write_le(patch_ptr, patch_val, patch_size);
-		}
+		const aout_object_file_t *mod = ls->modules[m];
+		ls->layout[m].text = out->text_segment->size;
+		ls->layout[m].data = out->data_segment->size;
+		ls->layout[m].bss = out->header.a_bss;
+
+		byte_array_insert_range(out->text_segment, mod->text_segment->data, mod->text_segment->size);
+		byte_array_insert_range(out->data_segment, mod->data_segment->data, mod->data_segment->size);
+
+		if (out->text_segment->size != ls->layout[m].text + mod->text_segment->size ||
+			out->data_segment->size != ls->layout[m].data + mod->data_segment->size)
+			return AOUT_ERROR_MEMORY;
+
+		if (mod->header.a_bss < 0 || mod->header.a_bss > INT32_MAX - out->header.a_bss)
+			return AOUT_ERROR_LAYOUT;
+		out->header.a_bss += mod->header.a_bss;
 	}
-	
 	return AOUT_OK;
+}
+
+// Assign segment addresses and check that they fit without overlapping
+static int place_segments(link_state_t *ls, const aout_link_options_t *options)
+{
+	static const char *names[] = { "text", "data", "bss" };
+	aout_object_file_t *out = ls->out;
+	uint64_t limit = (uint64_t)1 << ls->machine->address_bits;
+	uint64_t start[3], end[3];
+	int i, j;
+
+	start[0] = options->text_base;
+	end[0] = start[0] + out->text_segment->size;
+	start[1] = options->has_data_base ? options->data_base : end[0];
+	end[1] = start[1] + out->data_segment->size;
+	start[2] = options->has_bss_base ? options->bss_base : end[1];
+	end[2] = start[2] + (uint32_t)out->header.a_bss;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (end[i] > limit)
+		{
+			fprintf(stderr, "Error: %s segment does not fit in the address space!\n", names[i]);
+			return AOUT_ERROR_LAYOUT;
+		}
+		for (j = 0; j < i; j++)
+		{
+			if (start[i] < end[i] && start[j] < end[j] && start[i] < end[j] && start[j] < end[i])
+			{
+				fprintf(stderr, "Error: %s and %s segments overlap!\n", names[j], names[i]);
+				return AOUT_ERROR_LAYOUT;
+			}
+		}
+	}
+
+	out->text_base = (uint32_t)start[0];
+	out->data_base = (uint32_t)start[1];
+	out->bss_base = (uint32_t)start[2];
+	return AOUT_OK;
+}
+
+// Collect the global definitions of all modules
+static void merge_globals(link_state_t *ls, size_t module_count)
+{
+	size_t m, i;
+
+	for (m = 0; m < module_count; m++)
+	{
+		const symbol_table_t *tbl = ls->modules[m]->symbol_table;
+		for (i = 0; i < tbl->size; i++)
+		{
+			aout_symbol_t sym = tbl->data[i].symbol;
+			if (!(sym.type & AOUT_SET_EXTERN) || (sym.type & AOUT_SET_UNDEFINED))
+				continue;
+
+			if (aout_index_of_symbol(ls->out, tbl->data[i].name) != AOUT_INVALID_INDEX)
+			{
+				fprintf(stderr, "Error: %s: symbol '%s' multiply defined!\n",
+					module_name(ls, m), tbl->data[i].name);
+				link_error(ls, AOUT_ERROR_SYMBOL_MULTIPLY_DEFINED);
+				continue;
+			}
+
+			sym = to_output_symbol(ls, m, sym);
+			aout_add_symbol(ls->out, tbl->data[i].name, &sym);
+		}
+	}
+}
+
+// Find the address a relocation refers to, without its addend
+static int relocation_target(link_state_t *ls, size_t m, const aout_relocation_entry_t *r, uint32_t *address)
+{
+	const symbol_table_t *tbl = ls->modules[m]->symbol_table;
+	aout_symbol_t sym;
+
+	if (!r->external)
+	{
+		switch (r->index)
+		{
+		case AOUT_SEG_TEXT:	*address = ls->out->text_base + ls->layout[m].text; return AOUT_OK;
+		case AOUT_SEG_DATA:	*address = ls->out->data_base + ls->layout[m].data; return AOUT_OK;
+		case AOUT_SEG_BSS:	*address = ls->out->bss_base + ls->layout[m].bss; return AOUT_OK;
+		}
+		return AOUT_ERROR_BAD_RELOCATION;
+	}
+
+	if (r->index >= tbl->size)
+		return AOUT_ERROR_BAD_RELOCATION;
+
+	sym = tbl->data[r->index].symbol;
+	if (!(sym.type & AOUT_SET_UNDEFINED))
+		sym = to_output_symbol(ls, m, sym);
+	else if (!aout_find_symbol(ls->out, tbl->data[r->index].name, &sym))
+	{
+		fprintf(stderr, "Error: %s: symbol '%s' not found!\n", module_name(ls, m), tbl->data[r->index].name);
+		return AOUT_ERROR_SYMBOL_NOT_FOUND;
+	}
+
+	*address = output_address(ls->out, &sym);
+	return AOUT_OK;
+}
+
+// Relocate one module's part of an output segment
+static void relocate_segment(link_state_t *ls, size_t m, const char *segment, const reloc_array_t *relocs,
+	size_t module_size, uint8_t *bytes, uint32_t base)
+{
+	int address_bits = ls->machine->address_bits;
+	int big_endian = ls->machine->big_endian;
+	size_t i;
+
+	for (i = 0; i < relocs->size; i++)
+	{
+		const aout_relocation_entry_t *r = &relocs->data[i];
+		int size = 1 << r->length;
+		int bits = size * 8;
+		uint32_t target = 0;
+		int64_t value;
+		int err;
+
+		if (size > 4 || r->spare != 0 || r->address > module_size || module_size - r->address < (size_t)size)
+			err = AOUT_ERROR_BAD_RELOCATION;
+		else
+			err = relocation_target(ls, m, r, &target);
+
+		if (err != AOUT_OK)
+		{
+			if (err == AOUT_ERROR_BAD_RELOCATION)
+				fprintf(stderr, "Error: %s: bad relocation at %s+" HEX_PREFIX "%X!\n",
+					module_name(ls, m), segment, (unsigned)r->address);
+			link_error(ls, err);
+			continue;
+		}
+
+		value = (int64_t)target + sign_extend(read_field(bytes + r->address, size, big_endian), bits);
+		if (r->pcrel)
+			value -= (int64_t)base + r->address;
+
+		// Addresses wrap, so only a field narrower than an address can overflow
+		value = sign_extend((uint64_t)value, address_bits);
+		if (bits < address_bits)
+		{
+			int64_t min = -((int64_t)1 << (bits - 1));
+			int64_t max = ((int64_t)1 << (r->pcrel ? bits - 1 : bits)) - 1;
+			if (value < min || value > max)
+			{
+				fprintf(stderr, "Error: %s: value out of range for %d-bit field at %s+" HEX_PREFIX "%X!\n",
+					module_name(ls, m), bits, segment, (unsigned)r->address);
+				link_error(ls, AOUT_ERROR_OVERFLOW);
+				continue;
+			}
+		}
+		else if (!r->pcrel)
+			value &= ((int64_t)1 << address_bits) - 1;
+
+		write_field(bytes + r->address, size, big_endian, (uint32_t)value);
+	}
+}
+
+static int set_link_entry(link_state_t *ls, const char *entry)
+{
+	uint32_t address;
+
+	if (entry)
+	{
+		aout_symbol_t sym;
+		if (!aout_find_symbol(ls->out, entry, &sym))
+		{
+			fprintf(stderr, "Error: entry symbol '%s' not found!\n", entry);
+			return AOUT_ERROR_SYMBOL_NOT_FOUND;
+		}
+		address = output_address(ls->out, &sym);
+	}
+	else
+		address = ls->out->text_base + ls->modules[0]->header.a_entry;
+
+	aout_set_entry_point(ls->out, address);
+	return AOUT_OK;
+}
+
+int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t module_count,
+	const aout_link_options_t *options)
+{
+	static const aout_link_options_t defaults;
+	link_state_t ls;
+	size_t m;
+
+	if (!options) options = &defaults;
+	if (!out || !modules || module_count == 0) return AOUT_ERROR;
+
+	for (m = 0; m < module_count; m++)
+		if (modules[m] == out) return AOUT_ERROR;
+
+	aout_clear(out);
+	ls.out = out;
+	ls.modules = modules;
+	ls.result = AOUT_OK;
+
+	ls.machine = find_machine(aout_get_machine(modules[0]));
+	for (m = 0; m < module_count; m++)
+	{
+		if (!ls.machine || aout_get_machine(modules[m]) != ls.machine->machine)
+		{
+			fprintf(stderr, "Error: %s: unknown or mismatched target machine!\n", module_name(&ls, m));
+			return AOUT_ERROR_MACHINE;
+		}
+	}
+	aout_set_machine(out, ls.machine->machine);
+
+	ls.layout = (module_layout_t*)malloc(module_count * sizeof(module_layout_t));
+	if (!ls.layout) return AOUT_ERROR_MEMORY;
+
+	ls.result = merge_segments(&ls, module_count);
+	if (ls.result == AOUT_OK)
+		ls.result = place_segments(&ls, options);
+
+	if (ls.result == AOUT_OK)
+	{
+		merge_globals(&ls, module_count);
+
+		for (m = 0; m < module_count; m++)
+		{
+			const aout_object_file_t *mod = modules[m];
+
+			// An empty segment may have no buffer to offset into
+			uint8_t *text = mod->text_segment->size ? out->text_segment->data + ls.layout[m].text : NULL;
+			uint8_t *data = mod->data_segment->size ? out->data_segment->data + ls.layout[m].data : NULL;
+
+			relocate_segment(&ls, m, "text", mod->text_relocs, mod->text_segment->size,
+				text, out->text_base + ls.layout[m].text);
+			relocate_segment(&ls, m, "data", mod->data_relocs, mod->data_segment->size,
+				data, out->data_base + ls.layout[m].data);
+		}
+
+		link_error(&ls, set_link_entry(&ls, options->entry));
+	}
+
+	free(ls.layout);
+
+	if (ls.result != AOUT_OK)
+		aout_clear(out);
+	return ls.result;
 }
 
 // === File I/O ===
@@ -799,7 +969,7 @@ int aout_write_file_named(aout_object_file_t *obj, const char *name)
 	if (!f) return AOUT_ERROR_FILE;
 	
 	result = aout_write_file(obj, f);
-	fclose(f);
+	if (fclose(f) != 0) result = AOUT_ERROR_FILE;
 	
 	if (result == AOUT_OK)
 	{
@@ -849,7 +1019,7 @@ int aout_write_file(aout_object_file_t *obj, FILE *fptr)
 	for (i = 0; i < obj->string_table->size; i++)
 		fputc(obj->string_table->data[i], fptr);
 	
-	return AOUT_OK;
+	return ferror(fptr) ? AOUT_ERROR_FILE : AOUT_OK;
 }
 
 int aout_read_file_named(aout_object_file_t *obj, const char *name)
@@ -871,91 +1041,115 @@ int aout_read_file_named(aout_object_file_t *obj, const char *name)
 	return result;
 }
 
-int aout_read_file(aout_object_file_t *obj, FILE *fptr)
+static int read_bytes(byte_array_t *arr, int32_t count, FILE *fptr)
 {
-	int i, c;
-	aout_symbol_t *st;
-	
-	assert(fptr != NULL);
-	if (!fptr) return AOUT_ERROR_FILE;
-	
-	aout_clear(obj);
-	
-	// Read header
+	int32_t i;
+	for (i = 0; i < count; i++)
+	{
+		int c = fgetc(fptr);
+		if (c == EOF) return AOUT_ERROR_FORMAT;
+		if (byte_array_push(arr, (uint8_t)c) != AOUT_OK) return AOUT_ERROR_MEMORY;
+	}
+	return AOUT_OK;
+}
+
+static int read_relocs(reloc_array_t *arr, int32_t count, FILE *fptr)
+{
+	int32_t i;
+	for (i = 0; i < count; i++)
+	{
+		aout_relocation_entry_t re;
+		if (fread(&re, sizeof(re), 1, fptr) != 1) return AOUT_ERROR_FORMAT;
+		if (reloc_array_push(arr, &re) != AOUT_OK) return AOUT_ERROR_MEMORY;
+	}
+	return AOUT_OK;
+}
+
+static int read_contents(aout_object_file_t *obj, byte_array_t *syms, FILE *fptr)
+{
+	const aout_header_t *h = &obj->header;
+	int32_t i;
+	int c, err;
+
 	if (fread(&obj->header, sizeof(obj->header), 1, fptr) != 1)
-		return AOUT_ERROR_FILE;
-	
-	// Read text segment
-	for (i = 0; i < obj->header.a_text; i++)
+		return AOUT_ERROR_FORMAT;
+
+	if ((h->a_magic & 0xFFFF) != AOUT_MAGIC || h->a_text < 0 || h->a_data < 0 || h->a_bss < 0 ||
+		h->a_trsize < 0 || h->a_drsize < 0 ||
+		h->a_syms < 0 || h->a_syms > INT32_MAX / (int32_t)sizeof(aout_symbol_t))
+		return AOUT_ERROR_FORMAT;
+
+	if ((err = read_bytes(obj->text_segment, h->a_text, fptr)) != AOUT_OK ||
+		(err = read_bytes(obj->data_segment, h->a_data, fptr)) != AOUT_OK ||
+		(err = read_relocs(obj->text_relocs, h->a_trsize, fptr)) != AOUT_OK ||
+		(err = read_relocs(obj->data_relocs, h->a_drsize, fptr)) != AOUT_OK ||
+		(err = read_bytes(syms, h->a_syms * (int32_t)sizeof(aout_symbol_t), fptr)) != AOUT_OK)
+		return err;
+
+	// The string table is the rest of the file
+	while ((c = fgetc(fptr)) != EOF)
 	{
-		c = fgetc(fptr);
-		byte_array_push(obj->text_segment, (uint8_t)c);
+		if (byte_array_push(obj->string_table, (uint8_t)c) != AOUT_OK)
+			return AOUT_ERROR_MEMORY;
 	}
-	
-	// Read data segment
-	for (i = 0; i < obj->header.a_data; i++)
-	{
-		c = fgetc(fptr);
-		byte_array_push(obj->data_segment, (uint8_t)c);
-	}
-	
-	// Read text relocations
-	for (i = 0; i < obj->header.a_trsize; i++)
-	{
-		aout_relocation_entry_t re;
-		memset(&re, 0, sizeof(re));
-		fread(&re, sizeof(re), 1, fptr);
-		reloc_array_push(obj->text_relocs, &re);
-	}
-	
-	// Read data relocations
-	for (i = 0; i < obj->header.a_drsize; i++)
-	{
-		aout_relocation_entry_t re;
-		memset(&re, 0, sizeof(re));
-		fread(&re, sizeof(re), 1, fptr);
-		reloc_array_push(obj->data_relocs, &re);
-	}
-	
-	// Read symbol table (temporary storage)
-	st = (aout_symbol_t*)malloc(obj->header.a_syms * sizeof(aout_symbol_t));
-	if (!st) return AOUT_ERROR_MEMORY;
-	
-	for (i = 0; i < obj->header.a_syms; i++)
-		fread(&st[i], sizeof(aout_symbol_t), 1, fptr);
-	
-	// Read string table
-	c = fgetc(fptr);
-	while (c != EOF)
-	{
-		byte_array_push(obj->string_table, (uint8_t)c);
-		c = fgetc(fptr);
-	}
-	
+	if (ferror(fptr)) return AOUT_ERROR_FILE;
+
+	// Every name must be terminated
+	if (obj->string_table->size > 0 && obj->string_table->data[obj->string_table->size - 1] != 0)
+		return AOUT_ERROR_FORMAT;
+
 	// Build symbol table with names from string table
-	for (i = 0; i < obj->header.a_syms; i++)
+	for (i = 0; i < h->a_syms; i++)
 	{
-		char *name = (char*)&obj->string_table->data[st[i].name_offset];
+		aout_symbol_t sym;
+		const char *name;
 		size_t *index_ptr;
-		
-		symbol_table_push(obj->symbol_table, name, &st[i]);
-		
+
+		memcpy(&sym, syms->data + (size_t)i * sizeof(sym), sizeof(sym));
+		if (sym.name_offset >= obj->string_table->size)
+			return AOUT_ERROR_FORMAT;
+
+		if (symbol_table_push(obj->symbol_table, (const char*)obj->string_table->data + sym.name_offset, &sym) != AOUT_OK)
+			return AOUT_ERROR_MEMORY;
+		name = obj->symbol_table->data[i].name;
+
 		// Add to lookup
 		index_ptr = (size_t*)malloc(sizeof(size_t));
+		if (!index_ptr) return AOUT_ERROR_MEMORY;
 		*index_ptr = i;
-		ht_insert((HashTable*)obj->symbol_lookup, obj->symbol_table->data[i].name, index_ptr);
-		
+		ht_insert((HashTable*)obj->symbol_lookup, name, index_ptr);
+
 		// Add to reverse lookups
-		if (st[i].type & AOUT_SET_TEXT)
-			addr_name_array_insert(obj->code_symbol_rlookup, st[i].value, obj->symbol_table->data[i].name);
-		else if (st[i].type & AOUT_SET_DATA)
-			addr_name_array_insert(obj->data_symbol_rlookup, st[i].value, obj->symbol_table->data[i].name);
-		else if (st[i].type & AOUT_SET_BSS)
-			addr_name_array_insert(obj->bss_symbol_rlookup, st[i].value, obj->symbol_table->data[i].name);
+		if (sym.type & AOUT_SET_TEXT)
+			addr_name_array_insert(obj->code_symbol_rlookup, sym.value, name);
+		else if (sym.type & AOUT_SET_DATA)
+			addr_name_array_insert(obj->data_symbol_rlookup, sym.value, name);
+		else if (sym.type & AOUT_SET_BSS)
+			addr_name_array_insert(obj->bss_symbol_rlookup, sym.value, name);
 	}
-	
-	free(st);
+
 	return AOUT_OK;
+}
+
+int aout_read_file(aout_object_file_t *obj, FILE *fptr)
+{
+	byte_array_t *syms;
+	int result;
+
+	assert(fptr != NULL);
+	if (!fptr) return AOUT_ERROR_FILE;
+
+	aout_clear(obj);
+
+	syms = byte_array_create();
+	if (!syms) return AOUT_ERROR_MEMORY;
+
+	result = read_contents(obj, syms, fptr);
+	byte_array_free(syms);
+
+	if (result != AOUT_OK)
+		aout_clear(obj);
+	return result;
 }
 
 // === Debug/Dump functions ===
