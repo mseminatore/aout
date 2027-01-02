@@ -145,6 +145,31 @@ static void test_linking(void)
 	aout_free(a);
 	aout_free(b);
 
+	COMMENT("BSS_START and BSS_END are defined by the linker...");
+	a = MODULE_6809(0x8E, 0x00, 0x00, 0x8C, 0x00, 0x00);		// LDX #BSS_START, CMPX #BSS_END
+	aout_alloc_bss(a, 2);
+	text_reloc(a, 1, add_symbol(a, "BSS_START", IMPORT, 0), 1, 1, 0);
+	text_reloc(a, 4, add_symbol(a, "BSS_END", IMPORT, 0), 1, 1, 0);
+	b = MODULE_6809(0x39);
+	aout_alloc_bss(b, 3);
+	modules[0] = a;
+	modules[1] = b;
+	memset(&opt, 0, sizeof(opt));
+	opt.text_base = 0x1000;
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x8E, 0x10, 0x07, 0x8C, 0x10, 0x0C, 0x39));
+	opt.has_bss_base = 1;
+	opt.bss_base = 0xFFFB;						// the end wraps to 0
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x8E, 0xFF, 0xFB, 0x8C, 0x00, 0x00, 0x39));
+	add_symbol(b, "BSS_END", GLOBAL_TEXT, 0);	// a module's own definition is used
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
+	TEST(TEXT_IS(out, 0x8E, 0xFF, 0xFB, 0x8C, 0x10, 0x06, 0x39));
+	aout_free(a);
+	aout_free(b);
+	TEST(link2(out, MODULE_6809(0x39), MODULE_6809(0x39), 0) == AOUT_OK);
+	TEST(!aout_find_symbol(out, "BSS_START", &sym));	// not needed
+
 	COMMENT("Little-endian targets...");
 	a = make_module(AOUT_MACH_Z80, (const uint8_t[]){0xCD, 0x00, 0x00, 0x18, 0xFF}, 5);	// CALL F, JR F
 	text_reloc(a, 1, add_symbol(a, "F", IMPORT, 0), 1, 1, 0);

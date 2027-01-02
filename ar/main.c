@@ -460,7 +460,7 @@ static int cmd_extract(const char *archive, char **names, int nnames, int verbos
 			if (msize & 1)
 				fgetc(f);
 			
-				if (verbose)
+			if (verbose)
 				printf("x - %s\n", mname);
 		}
 		else

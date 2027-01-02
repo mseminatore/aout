@@ -81,6 +81,10 @@ Files made by `ar` are libraries. Only members that define a symbol the program 
 are linked, so unused ones take no space. The order of libraries on the command line
 does not matter, except that the first one to define a symbol is used.
 
+The linker defines `BSS_START` and `BSS_END`, the address of the bss segment and of the
+first byte after it, if a file needs them and none defines them. Startup code can use
+them to clear the segment, as its contents are not in the output file.
+
 The output is an executable: it records its segment addresses, and cannot be linked again.
 
 ### `ar` — create and manage static libraries

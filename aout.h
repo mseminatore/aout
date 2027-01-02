@@ -300,6 +300,9 @@ typedef struct aout_link_options_t
 // not changed and out must not be one of them. All symbol and relocation errors
 // are reported to stderr; the first error code is returned and out is cleared.
 //
+// If modules refer to BSS_START or BSS_END and none defines them, they are the
+// address of the bss segment and of the first byte after it.
+//
 // Modules must be object files, not already linked programs.
 //
 // On success out is an executable with its segment bases set, an absolute entry point, and the

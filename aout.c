@@ -795,6 +795,33 @@ static void merge_globals(link_state_t *ls, size_t module_count)
 	}
 }
 
+// Define the symbols that the linker provides, if a module needs them and
+// none defines them
+static void add_linker_symbols(link_state_t *ls, size_t module_count)
+{
+	static const char *names[] = { "BSS_START", "BSS_END" };
+	size_t i, m;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+	{
+		aout_symbol_t sym;
+		int needed = 0;
+
+		if (aout_index_of_symbol(ls->out, names[i]) != AOUT_INVALID_INDEX)
+			continue;
+
+		for (m = 0; m < module_count && !needed; m++)
+			needed = aout_find_symbol(ls->modules[m], names[i], &sym) && (sym.type & AOUT_SET_UNDEFINED);
+		if (!needed)
+			continue;
+
+		memset(&sym, 0, sizeof(sym));
+		sym.type = AOUT_SET_BSS | AOUT_SET_EXTERN;
+		sym.value = i == 0 ? 0 : (uint32_t)ls->out->header.a_bss;
+		aout_add_symbol(ls->out, names[i], &sym);
+	}
+}
+
 // Find the address a relocation refers to, without its addend
 static int relocation_target(link_state_t *ls, size_t m, const aout_relocation_entry_t *r, uint32_t *address)
 {
@@ -953,6 +980,7 @@ int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t modu
 	if (ls.result == AOUT_OK)
 	{
 		merge_globals(&ls, module_count);
+		add_linker_symbols(&ls, module_count);
 
 		for (m = 0; m < module_count; m++)
 		{
