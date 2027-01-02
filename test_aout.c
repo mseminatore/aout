@@ -165,6 +165,34 @@ static void test_linking(void)
 	add_symbol(b, "BSS_END", GLOBAL_TEXT, 0);	// a module's own definition is used
 	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
 	TEST(TEXT_IS(out, 0x8E, 0xFF, 0xFB, 0x8C, 0x10, 0x06, 0x39));
+
+	COMMENT("Map file...");
+	add_symbol(a, "LOCAL", AOUT_SET_BSS, 1);
+	add_symbol(a, ".HIDDEN", AOUT_SET_TEXT, 0);
+	TEST(aout_link(out, modules, 2, &opt) == AOUT_OK);
+	{
+		char map[2048];
+		size_t n = 0;
+		FILE *f = tmpfile();
+		TEST(f != NULL);
+		if (f)
+		{
+			TEST(aout_write_map(out, modules, 2, f) == AOUT_OK);
+			rewind(f);
+			n = fread(map, 1, sizeof(map) - 1, f);
+			fclose(f);
+		}
+		map[n] = 0;
+		TEST(strstr(map, "BSS      $FFFB  $FFFF         5\n") != NULL);
+		TEST(strstr(map, "DATA     $1007      -         0\n") != NULL);
+		TEST(strstr(map, "TEXT     $1006  $1006         1  <unnamed>\n") != NULL);
+		TEST(strstr(map, "$FFFB    BSS      global  BSS_START                 (linker)\n"
+			"$FFFC    BSS      local   LOCAL                     <unnamed>\n") != NULL);
+		TEST(strstr(map, "$1006    TEXT     global  BSS_END                   <unnamed>\n") != NULL);
+		TEST(strstr(map, "HIDDEN") == NULL);
+	}
+	TEST(aout_write_map(a, modules, 2, stdout) == AOUT_ERROR);	// not linked
+
 	aout_free(a);
 	aout_free(b);
 	TEST(link2(out, MODULE_6809(0x39), MODULE_6809(0x39), 0) == AOUT_OK);

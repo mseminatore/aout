@@ -72,6 +72,7 @@ Usage: ld [options] file1.o [file2.o ...] [library.a ...]
   -d addr       base address for data segment (default: after text)
   -u addr       base address for bss segment (default: after data)
   -e symbol     entry point (default: that of the first file)
+  -m mapfile    write the addresses of modules and symbols to a file
 ```
 
 Links object files left-to-right using `aout_link`. Data follows text and bss follows
@@ -84,6 +85,9 @@ does not matter, except that the first one to define a symbol is used.
 The linker defines `BSS_START` and `BSS_END`, the address of the bss segment and of the
 first byte after it, if a file needs them and none defines them. Startup code can use
 them to clear the segment, as its contents are not in the output file.
+
+The map file lists the address and size of each segment and module, then all symbols by
+address, including the local ones in the object files.
 
 The output is an executable: it records its segment addresses, and cannot be linked again.
 

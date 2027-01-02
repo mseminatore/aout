@@ -1006,6 +1006,162 @@ int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t modu
 	return ls.result;
 }
 
+typedef struct map_symbol_t
+{
+	uint32_t address;
+	uint32_t type;
+	const char *name;
+	const char *module;
+} map_symbol_t;
+
+// By address, global symbols first, then by name
+static int compare_map_symbols(const void *a, const void *b)
+{
+	const map_symbol_t *x = (const map_symbol_t*)a;
+	const map_symbol_t *y = (const map_symbol_t*)b;
+
+	if (x->address != y->address)
+		return x->address < y->address ? -1 : 1;
+	if ((x->type ^ y->type) & AOUT_SET_EXTERN)
+		return (x->type & AOUT_SET_EXTERN) ? -1 : 1;
+	return strcmp(x->name, y->name);
+}
+
+static void write_map_range(FILE *f, const char *segment, int digits, uint32_t start, uint32_t size, const char *module)
+{
+	if (size)
+		fprintf(f, "%-8s $%0*X  $%0*X  %8u", segment, digits, (unsigned)start,
+			digits, (unsigned)(start + (size - 1)), (unsigned)size);
+	else
+		fprintf(f, "%-8s $%0*X  %*s  %8u", segment, digits, (unsigned)start, digits + 1, "-", 0u);
+	if (module)
+		fprintf(f, "  %s", module);
+	fputc('\n', f);
+}
+
+int aout_write_map(const aout_object_file_t *image, aout_object_file_t **modules, size_t module_count, FILE *f)
+{
+	static const char *names[] = { "TEXT", "DATA", "BSS" };
+	const machine_info_t *machine;
+	link_state_t ls;
+	map_symbol_t *symbols;
+	uint32_t end[3] = { 0, 0, 0 };
+	size_t m, i, count = 0, capacity;
+	int digits, width, s;
+
+	if (!image || !modules || !f || !aout_is_executable(image)) return AOUT_ERROR;
+	machine = find_machine(aout_get_machine(image));
+	if (!machine) return AOUT_ERROR_MACHINE;
+	digits = machine->address_bits / 4;
+	width = digits + 1;
+
+	capacity = image->symbol_table->size;
+	for (m = 0; m < module_count; m++)
+		capacity += modules[m]->symbol_table->size;
+
+	memset(&ls, 0, sizeof(ls));
+	ls.layout = (module_layout_t*)malloc((module_count + 1) * sizeof(module_layout_t));
+	symbols = (map_symbol_t*)malloc((capacity + 1) * sizeof(map_symbol_t));
+	if (!ls.layout || !symbols)
+	{
+		free(ls.layout);
+		free(symbols);
+		return AOUT_ERROR_MEMORY;
+	}
+
+	// The same layout as merge_segments()
+	for (m = 0; m < module_count; m++)
+	{
+		ls.layout[m].text = end[0];
+		ls.layout[m].data = end[1];
+		ls.layout[m].bss = end[2];
+		end[0] += (uint32_t)modules[m]->text_segment->size;
+		end[1] += (uint32_t)modules[m]->data_segment->size;
+		end[2] += (uint32_t)modules[m]->header.a_bss;
+	}
+
+	fprintf(f, "%-8s %-*s  %-*s  %8s\n", "Segment", width, "Start", width, "End", "Size");
+	write_map_range(f, names[0], digits, image->text_base, end[0], NULL);
+	write_map_range(f, names[1], digits, image->data_base, end[1], NULL);
+	write_map_range(f, names[2], digits, image->bss_base, end[2], NULL);
+	fprintf(f, "\nEntry point: $%0*X\n", digits, (unsigned)image->header.a_entry);
+
+	// Where each module is, without its empty segments
+	fprintf(f, "\n%-8s %-*s  %-*s  %8s  Module\n", "Segment", width, "Start", width, "End", "Size");
+	for (s = 0; s < 3; s++)
+	{
+		for (m = 0; m < module_count; m++)
+		{
+			const aout_object_file_t *mod = modules[m];
+			const char *name = mod->filename ? mod->filename : "<unnamed>";
+			uint32_t size = s == 0 ? (uint32_t)mod->text_segment->size :
+				s == 1 ? (uint32_t)mod->data_segment->size : (uint32_t)mod->header.a_bss;
+			uint32_t start = s == 0 ? image->text_base + ls.layout[m].text :
+				s == 1 ? image->data_base + ls.layout[m].data : image->bss_base + ls.layout[m].bss;
+
+			if (size)
+				write_map_range(f, names[s], digits, start, size, name);
+		}
+	}
+
+	// Symbols of the modules, except the ones assemblers generate
+	for (m = 0; m < module_count; m++)
+	{
+		const symbol_table_t *tbl = modules[m]->symbol_table;
+		for (i = 0; i < tbl->size; i++)
+		{
+			aout_symbol_t sym = tbl->data[i].symbol;
+			if ((sym.type & AOUT_SET_UNDEFINED) || tbl->data[i].name[0] == '.')
+				continue;
+
+			sym = to_output_symbol(&ls, m, sym);
+			symbols[count].address = output_address(image, &sym);
+			symbols[count].type = sym.type;
+			symbols[count].name = tbl->data[i].name;
+			symbols[count].module = modules[m]->filename ? modules[m]->filename : "<unnamed>";
+			count++;
+		}
+	}
+
+	// and those defined by the linker
+	for (i = 0; i < image->symbol_table->size; i++)
+	{
+		const symbol_entry_t *entry = &image->symbol_table->data[i];
+		int found = 0;
+
+		for (m = 0; m < module_count && !found; m++)
+		{
+			aout_symbol_t sym;
+			found = aout_find_symbol(modules[m], entry->name, &sym) &&
+				(sym.type & AOUT_SET_EXTERN) && !(sym.type & AOUT_SET_UNDEFINED);
+		}
+		if (found)
+			continue;
+
+		symbols[count].address = output_address(image, &entry->symbol);
+		symbols[count].type = entry->symbol.type;
+		symbols[count].name = entry->name;
+		symbols[count].module = "(linker)";
+		count++;
+	}
+
+	qsort(symbols, count, sizeof(symbols[0]), compare_map_symbols);
+
+	fprintf(f, "\n%-*s  %-7s  %-6s  %-24s  Module\n", width > 7 ? width : 7, "Address", "Segment", "Scope", "Symbol");
+	for (i = 0; i < count; i++)
+	{
+		uint32_t type = symbols[i].type;
+		fprintf(f, "$%0*X%*s  %-7s  %-6s  %-24s  %s\n", digits, (unsigned)symbols[i].address,
+			width < 7 ? 7 - width : 0, "",
+			(type & AOUT_SET_TEXT) ? names[0] : (type & AOUT_SET_DATA) ? names[1] : (type & AOUT_SET_BSS) ? names[2] : "ABS",
+			(type & AOUT_SET_EXTERN) ? "global" : "local", symbols[i].name, symbols[i].module);
+	}
+
+	free(ls.layout);
+	free(symbols);
+	return ferror(f) ? AOUT_ERROR_FILE : AOUT_OK;
+}
+
 // === File I/O ===
 
 int aout_write_file_named(aout_object_file_t *obj, const char *name)

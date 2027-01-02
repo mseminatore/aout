@@ -4,6 +4,7 @@
 #include <string.h>
 
 static const char *g_output  = "a.out";
+static const char *g_map     = NULL;
 static aout_link_options_t g_options;
 
 static void usage(void)
@@ -13,7 +14,8 @@ static void usage(void)
 	puts("-b addr\t\tset text segment base address (default: 0)");
 	puts("-d addr\t\tset data segment base address (default: after text)");
 	puts("-u addr\t\tset bss (uninitialized data) base address (default: after data)");
-	puts("-e symbol\tset entry point (default: that of the first file)\n");
+	puts("-e symbol\tset entry point (default: that of the first file)");
+	puts("-m mapfile\twrite the addresses of modules and symbols to a file\n");
 	exit(0);
 }
 
@@ -41,6 +43,17 @@ static uint32_t address_arg(int argc, char *argv[], int *i)
 	return (uint32_t)address;
 }
 
+/* Write the map file, returns 0 if that fails */
+static int write_map(const aout_object_file_t *image, const aout_link_set_t *set)
+{
+	FILE *f = fopen(g_map, "w");
+	int ok;
+
+	if (!f) return 0;
+	ok = aout_write_map(image, set->modules.data, set->modules.size, f) == AOUT_OK;
+	return fclose(f) == 0 && ok;
+}
+
 /* Returns index of first non-option argument */
 static int parse_opts(int argc, char *argv[])
 {
@@ -54,6 +67,9 @@ static int parse_opts(int argc, char *argv[])
 			break;
 		case 'e':
 			g_options.entry = option_arg(argc, argv, &i, "a symbol");
+			break;
+		case 'm':
+			g_map = option_arg(argc, argv, &i, "a filename");
 			break;
 		case 'b':
 			g_options.text_base = address_arg(argc, argv, &i);
@@ -131,6 +147,12 @@ int main(int argc, char *argv[])
 	if (aout_write_file_named(result, g_output) != AOUT_OK)
 	{
 		fprintf(stderr, "error: cannot write '%s'\n", g_output);
+		goto done;
+	}
+
+	if (g_map && !write_map(result, &set))
+	{
+		fprintf(stderr, "error: cannot write '%s'\n", g_map);
 		goto done;
 	}
 

@@ -310,6 +310,10 @@ typedef struct aout_link_options_t
 int aout_link(aout_object_file_t *out, aout_object_file_t **modules, size_t module_count,
 	const aout_link_options_t *options);
 
+// Write a map: the addresses of the segments, of each module and of all symbols.
+// Use the result of aout_link() and the same modules, in the same order.
+int aout_write_map(const aout_object_file_t *image, aout_object_file_t **modules, size_t module_count, FILE *f);
+
 // A growable list of object files, which owns them
 typedef struct aout_object_list_t
 {
